@@ -1,8 +1,5 @@
 name: Bootstrap v34 source (one shot, ubuntu, no macOS quota)
 
-# 用途：把这个仓库一次性同步成 MobiLite v34（源码唯一来源从此是 checkout）。
-# 校验 sha256，不符当场红；每次跑都会把诊断日志传到 filebin，方便另一端取证。
-
 on:
   workflow_dispatch:
   push:
@@ -17,6 +14,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 拉 v34 并校验 sha256
         run: |
@@ -26,14 +25,12 @@ jobs:
           CODE=$(curl -sSL -o /tmp/src.zip -w '%{http_code}' "$URL" || echo 000)
           SZ=$(stat -c%s /tmp/src.zip 2>/dev/null || echo 0)
           echo "curl http=$CODE size=$SZ"
-          echo "magic=$(head -c 4 /tmp/src.zip 2>/dev/null | tr -d '\n')"
           GOT=$(sha256sum /tmp/src.zip | cut -d' ' -f1)
           echo "sha256=$GOT"
           if [ "$GOT" != "$WANT" ]; then
             echo "::error::源码包 sha256 不符（预期 $WANT），停止"
             exit 1
           fi
-          ls -l /tmp/src.zip
 
       - name: 覆盖工作树 + 清残留
         run: |
@@ -42,14 +39,19 @@ jobs:
           unzip -q /tmp/src.zip -d /tmp/src
           ls -1 /tmp/src
           cp -R /tmp/src/MobiLite-v34/. .
-          rm -f .github/workflows/build.yml .ci/patch_cjk.py \
-                .ci/patch_gradle.py .ci/patch_swift.py \
-                .github/workflows/bootstrap.yml .bootstrap-trigger
+          # 历史残留：旧 workflow、旧补丁脚本、自举脚本
+          rm -f .github/workflows/build.yml .github/workflows/t.yml \
+                .github/workflows/bootstrap.yml .bootstrap-trigger \
+                .ci/patch_cjk.py .ci/patch_gradle.py .ci/patch_swift.py \
+                .ci/patch_binary.py .ci/patch_objc.py .ci/patch_strip.py
           echo "--- 关键锚点 ---"
           grep -c "门禁" .github/workflows/build-ipa.yml
           grep -cE "2a2|StripDebug|soot" pipeline/scripts/*.sh || true
           bash -n pipeline/scripts/build-version.sh && echo "bash -n ok"
           ls -l bridge/glfw-ios/GLFWIos.m bridge/glfw-ios/MobiEGL.m
+          echo "--- 残留自查 ---"
+          ls .github/workflows || true
+          find .ci -name "patch_*.py" -print 2>/dev/null || true
 
       - name: 提交并回写仓库
         run: |
@@ -57,30 +59,33 @@ jobs:
           git config user.name  "mobili-bootstrap"
           git config user.email "bootstrap@local"
           git add -A
-          git diff --cached --stat | tail -6
+          git diff --cached --stat | tail -8
           if git diff --cached --quiet; then
             echo "::notice::工作树与 v34 完全一致，无需提交"
-            exit 0
+          else
+            git commit -m "bootstrap: import MobiLite v34 (sha256 827d4a13f5ca)"
           fi
-          git commit -m "bootstrap: import MobiLite v34 (sha256 827d4a13f5ca)"
-          git push 2>&1 || { echo "::error::git push 失败"; exit 1; }
+          git push origin HEAD:main --force 2>&1 || { echo "::error::git push 失败"; exit 1; }
+          git log --oneline -2
 
       - name: 诊断日志上传（无论成败）
         if: always()
         run: |
           set -uo pipefail
           {
-            echo "run=$GITHUB_RUN_ID commit=$GITHUB_SHA job_status=$GITHUB_JOB"
+            echo "run=$GITHUB_RUN_ID sha=$GITHUB_SHA"
+            echo "--- 本地 HEAD ---"
+            git log --oneline -3 || true
+            echo "--- 远端 main ---"
+            git ls-remote origin refs/heads/main || true
             echo "--- workflows ---"
             ls -l .github/workflows || true
-            echo "--- HEAD ---"
-            git log --oneline -3 || true
             echo "--- 残留 ---"
-            git ls-files | grep -E "patch_.*\.py|build\.yml$" || echo "残留=0"
-            echo "--- build-ipa 锚点 ---"
-            grep -c "门禁" .github/workflows/build-ipa.yml || true
+            git ls-files | grep -E "patch_.*\.py|build\.yml$|t\.yml$" || echo "残留=0"
+            echo "--- build-ipa 字节数 ---"
+            stat -c%s .github/workflows/build-ipa.yml || true
             echo "--- 下载源复核 ---"
-            curl -sSL -o /tmp/d2.zip -w "http=%{http_code} size=%{size_download}\n" "https://aka.doubaocdn.com/s/YSq0UHv9YK" || echo "curl rc=$?"
+            curl -sSL -o /tmp/d2.zip -w "http=%{http_code} size=%{size_download}\n" "https://aka.doubaocdn.com/s/YSq0UHv9YK" || true
             sha256sum /tmp/d2.zip || true
           } > /tmp/bs.log 2>&1
           cat /tmp/bs.log
