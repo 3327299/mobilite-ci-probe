@@ -1,5 +1,9 @@
 name: Bootstrap v34 source (one shot, ubuntu, no macOS quota)
 
+# 说明：GITHUB_TOKEN（GitHub App）没有 workflows 权限，无法回写 .github/workflows/*。
+# 因此本 workflow 只同步「非 workflow」文件；build-ipa.yml 由另一端用有 workflows 权限的
+# 接口单独替换。sha256 仍逐次校验，不符即红。
+
 on:
   workflow_dispatch:
   push:
@@ -28,18 +32,22 @@ jobs:
           echo "sha256=$got"
           test "$got" = "$WANT"
 
-      - name: 覆盖工作树 + 清残留
+      - name: 覆盖工作树 + 清残留（workflow 目录保持仓库现状）
         run: |
           set -euo pipefail
           rm -rf /tmp/src && mkdir -p /tmp/src
           unzip -q /tmp/src.zip -d /tmp/src
           cp -R /tmp/src/MobiLite-v34/. .
-          rm -f .github/workflows/build.yml .github/workflows/t.yml \
-                .github/workflows/bootstrap.yml .bootstrap-trigger \
-                .ci/patch_cjk.py .ci/patch_gradle.py .ci/patch_swift.py \
-                .ci/patch_binary.py .ci/patch_objc.py .ci/patch_strip.py
+          rm -f .ci/patch_cjk.py .ci/patch_gradle.py .ci/patch_swift.py \
+                .ci/patch_binary.py .ci/patch_objc.py .ci/patch_strip.py \
+                .bootstrap-trigger
+          git checkout HEAD -- .github/workflows
+          echo "--- 锚点（工作树）---"
           grep -c "门禁" .github/workflows/build-ipa.yml
           bash -n pipeline/scripts/build-version.sh && echo "bash -n ok"
+          for f in pipeline/scripts/build-version.sh bridge/glfw-ios/GLFWIos.m bridge/glfw-ios/MobiEGL.m; do
+            echo "$(stat -c%s $f) $f"
+          done
 
       - name: 提交
         run: |
@@ -48,8 +56,8 @@ jobs:
           git config user.email "bootstrap@local"
           git add -A
           git diff --cached --stat | tail -8
-          git commit -m "bootstrap: import MobiLite v34 (sha256 827d4a13f5ca)" || echo "nothing to commit"
-          git push origin HEAD:main --force > /tmp/push.log 2>&1
+          git commit -m "bootstrap: import MobiLite v34 source (sha256 827d4a13f5ca)" || echo "nothing to commit"
+          git push origin HEAD:main > /tmp/push.log 2>&1
           echo "push_rc=$?"
           cat /tmp/push.log
 
@@ -64,15 +72,13 @@ jobs:
             git ls-remote origin refs/heads/main || true
             echo "=== workflows ==="
             ls -l .github/workflows || true
-            echo "=== 关键文件 sha512 ==="
-            for f in .github/workflows/build-ipa.yml pipeline/scripts/build-version.sh bridge/glfw-ios/GLFWIos.m bridge/glfw-ios/MobiEGL.m; do
-              [ -f "$f" ] && echo "$(stat -c%s $f) $f"
-            done
-            echo "=== token 权限试验 ==="
-            curl -sS -o /dev/null -w "repos_api=%{http_code}\n" -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY" || true
+            echo "=== 文件数 ==="
+            git ls-files | wc -l
+            echo "=== 残留 ==="
+            git ls-files | grep -E "patch_.*\.py|build\.yml$|t\.yml$" || echo "残留=0"
+            echo "=== 关键锚点 ==="
+            grep -c "门禁" .github/workflows/build-ipa.yml || true
           } > /tmp/bs.log 2>&1
           cat /tmp/bs.log
           curl -sS -X POST --data-binary @/tmp/bs.log -w "upload=%{http_code}\n" \
             "https://filebin.net/mobilite-bootstrap/bs-${GITHUB_RUN_ID}.log" || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
