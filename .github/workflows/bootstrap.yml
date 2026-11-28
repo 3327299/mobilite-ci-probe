@@ -8,6 +8,10 @@ name: Bootstrap v34 source (one shot, ubuntu, no macOS quota)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bootstrap.yml'
 
 permissions:
   contents: write
