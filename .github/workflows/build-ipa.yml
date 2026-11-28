@@ -253,8 +253,14 @@ jobs:
         if: env.AOT_ON == '1'
         run: |
           set -u
+          mkdir -p "pipeline/build/$MC_VER"
+          cp "pipeline/build/$MC_VER/gradle-aot.log" "pipeline/build/$MC_VER/gradle-canary.log" 2>/dev/null || true
           find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' -prune -exec rm -rf {} + 2>/dev/null || true
-          echo "after canary cleanup:"; ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
+          # 金丝雀的 gradle 输出必须一起清。run 46157642908 就是反例：
+          # 只清 Frameworks 不清 build，full 直接 up-to-date 复用 narrow 的编译产物，
+          # s19 43 秒就 BUILD FAILED，包里装的其实是 narrow 的二进制。
+          rm -rf "pipeline/version-build/build" "pipeline/build/$MC_VER/aot-input" 2>/dev/null || true
+          ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
 
       - name: MobiVM AOT（真编版本二进制）
         id: s19
@@ -264,7 +270,10 @@ jobs:
           AOT_SCOPE: ${{ env.SCOPE }}
           ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json"
+          set -u
+          mkdir -p "pipeline/build/$MC_VER"
+          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" 2>&1 | tee "pipeline/build/$MC_VER/full-aot-stdout.log"
+          echo "full AOT stdout rc=${PIPESTATUS[0]}"
 
       # 门禁 1：AOT 没产出运行时就不许打包。
       # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
@@ -353,6 +362,12 @@ jobs:
             else
               echo "<none>"
             fi
+            echo
+            echo "## 4a. full AOT 结论（stdout 末 25 行，含 gradle 退出码与 4b/5 证物）"
+            tail -25 "pipeline/build/${MC_VER}/full-aot-stdout.log" 2>/dev/null || echo "<no full-aot-stdout.log>"
+            echo
+            echo "## 4b. gradle 失败段（若有）"
+            grep -A20 -E "What went wrong" "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null | head -25 || echo "<no error block>"
             echo
             echo "## 4. gradle-aot.log 末 60 行"
             tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
