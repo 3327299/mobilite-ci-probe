@@ -47,25 +47,49 @@ jobs:
       ROBOVM:  ${{ inputs.robovm   || '3.0.1' }}
     steps:
       - uses: actions/checkout@v4
+        id: s01
 
       - name: 参数回声（证明这次跑的是哪套输入）
+        id: s02
         run: |
           echo "MC_VER=$MC_VER AOT_ON=$AOT_ON SCOPE=$SCOPE ROBOVM=$ROBOVM"
           echo "event=${{ github.event_name }} ref=${{ github.ref_name }}"
 
+      # 前置自检：只花几十秒，能把"拉不到 robovm 工件 / 脚本没执行位"这类必死项在烧钱之前挡住。
+      - name: 前置自检（廉价，先判必死项）
+        id: s03
+        run: |
+          set -u
+          rc=0
+          for a in robovm-rt robovm-objc robovm-cocoatouch; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -I               "https://repo1.maven.org/maven2/com/mobidevelop/robovm/$a/$ROBOVM/$a-$ROBOVM.jar" || true)
+            echo "$a-$ROBOVM: HTTP $code"
+            [ "$code" = "200" ] || rc=1
+          done
+          for f in pipeline/scripts/build-version.sh pipeline/scripts/downgrade-all.sh \
+                   pipeline/scripts/fetch-vanilla.py pipeline/scripts/verify_framework.py \
+                   pipeline/verify/verify.sh pipeline/verify/major.py; do
+            [ -f "$f" ] || { echo "::error::缺少 $f"; rc=1; }
+          done
+          [ -f project.yml ] || { echo "::error::缺少 project.yml"; rc=1; }
+          exit $rc
+
       # 先排编译错误：GLFWIos.m / MobiEGL.m / Swift 都是在这一步过的。
       # 以前这个错误要等 AOT 跑完两小时才在最后一步冒出来，白烧配额。
       - name: ObjC/Swift 编译冒烟（AOT 之前）
+        id: s04
         run: |
           set -o pipefail
-          brew install xcodegen
+          mkdir -p ci-log
+          command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
           xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
             -configuration Debug -sdk iphoneos -derivedDataPath build-smoke \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tail -120
+            build 2>&1 | tee ci-log/compile-smoke.log | tail -120
 
       - name: JDK 21（跑 JvmDowngrader / 下载脚本）
+        id: s05
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -77,12 +101,19 @@ jobs:
       # Zulu 8 一旦装成功会把 JAVA_HOME 改成 JDK 8；而 JvmDowngrader 和 AOT 都要 JDK 21，
       # 所以先把 21 的路径记下来，装完 8 再还原。
       - name: 记住 JDK 21 的路径
+        id: s06
         run: |
-          set -eu
-          echo "JDK21_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          "$JAVA_HOME/bin/java" -version 2>&1 | head -2
+          set -u
+          J="${JAVA_HOME:-}"
+          if [ -z "$J" ]; then
+            echo "::error::setup-java 之后 JAVA_HOME 是空的，后面 JvmDowngrader/AOT 无从运行"
+            exit 1
+          fi
+          echo "JDK21_HOME=$J" >> "$GITHUB_ENV"
+          "$J/bin/java" -version 2>&1 | head -2
 
       - name: JDK 8（Zulu 才有 macOS arm64 的 8；失败也不许停整条链）
+        id: s07
         continue-on-error: true
         uses: actions/setup-java@v4
         with:
@@ -91,6 +122,7 @@ jobs:
           java-package: jdk
 
       - name: 还原 JAVA_HOME 到 JDK 21（并记下 JRE8 的真实位置）
+        id: s08
         run: |
           set -u
           if [ -n "${JDK21_HOME:-}" ] && [ -x "$JDK21_HOME/bin/java" ]; then
@@ -107,11 +139,13 @@ jobs:
           java -version 2>&1 | head -2
 
       - name: Gradle（version-build 没有 wrapper，CI 里现生成）
+        id: s09
         run: |
-          brew install gradle
+          command -v gradle >/dev/null || brew install gradle
           cd pipeline/version-build && gradle wrapper --gradle-version 8.8 && cd ..
 
       - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
+        id: s10
         run: |
           mkdir -p "$HOME/.tools"
           for a in robovm-rt robovm-objc robovm-cocoatouch; do
@@ -122,6 +156,7 @@ jobs:
           ls -l "$HOME/.tools"/robovm-*.jar
 
       - name: 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里）
+        id: s11
         run: |
           if curl -fsSL -o "$HOME/.tools/robovm-bro-bridge.jar" \
              "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-bro-bridge/$ROBOVM/robovm-bro-bridge-$ROBOVM.jar"; then
@@ -132,29 +167,35 @@ jobs:
           fi
 
       - name: 拉 JvmDowngrader
+        id: s12
         run: |
           mkdir -p "$HOME/.tools"
           curl -fsSL -o "$HOME/.tools/jvmdowngrader-all.jar" \
             https://repo1.maven.org/maven2/xyz/wagyourtail/jvmdowngrader/jvmdowngrader/2.0.1/jvmdowngrader-2.0.1-all.jar
 
       - name: 拉官方客户端
+        id: s13
         run: python3 pipeline/scripts/fetch-vanilla.py "$MC_VER" "/tmp/mc$MC_VER"
 
       - name: 生成 API 桩包（java.awt / javax.swing 的缺口）
+        id: s14
         run: |
           if [ -x pipeline/api-jar/build.sh ]; then ./pipeline/api-jar/build.sh; else echo "skip: 没有 api-jar/build.sh"; fi
 
       - name: 把官方 version.json 放进版本目录（App 内下载 assets 要用）
+        id: s15
         run: |
           mkdir -p "Frameworks/Versions/$MC_VER"
           cp "/tmp/mc$MC_VER/$MC_VER.json" "Frameworks/Versions/$MC_VER/version.json"
 
       - name: 全量降级到 52
+        id: s16
         run: |
           export JVD_JAR="$HOME/.tools/jvmdowngrader-all.jar"
           ./pipeline/scripts/downgrade-all.sh "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/out" 52
 
       - name: 验一遍（全 52、能加载）
+        id: s17
         run: |
           set -u
           D="/tmp/mc$MC_VER/out"
@@ -168,8 +209,35 @@ jobs:
               echo "::warning::有非 52 的类，见上面 NOT-52 行"
           fi
 
-      - name: MobiVM AOT（真编版本二进制）
+      # 金丝雀：先用 narrow 口径跑一遍 AOT（只 link 自己的包，分钟级）。
+      # full 一次要 1~2 小时 macOS 计时（计费 ×10），金丝雀红的时候跑 full 是纯烧额度。
+      - name: AOT 金丝雀（narrow，分钟级）
+        id: aot_canary
         if: env.AOT_ON == '1'
+        continue-on-error: true
+        env:
+          AOT_SCOPE: narrow
+          ROBOVM_VERSION: ${{ env.ROBOVM }}
+        run: |
+          set -u
+          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" \
+            "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" || \
+            echo "::warning::narrow 金丝雀失败，看 pipeline/build/$MC_VER/gradle-aot.log"
+          find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' 2>/dev/null | head -3 || true
+          tail -25 "pipeline/build/$MC_VER/gradle-aot.log" 2>/dev/null || echo "<no gradle-aot.log>"
+
+      # 金丝雀产物必须清掉，否则 full 失败时它会冒充最终运行时骗过门禁。
+      - name: 清掉金丝雀产物
+        id: s18
+        if: env.AOT_ON == '1'
+        run: |
+          set -u
+          find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' -prune -exec rm -rf {} + 2>/dev/null || true
+          echo "after canary cleanup:"; ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
+
+      - name: MobiVM AOT（真编版本二进制）
+        id: s19
+        if: env.AOT_ON == '1' && steps.aot_canary.outcome == 'success'
         continue-on-error: true
         env:
           AOT_SCOPE: ${{ env.SCOPE }}
@@ -180,6 +248,7 @@ jobs:
       # 门禁 1：AOT 没产出运行时就不许打包。
       # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
       - name: 门禁 · 必须有内置运行时
+        id: gate_runtime
         if: env.AOT_ON == '1'
         run: |
           set -u
@@ -202,9 +271,10 @@ jobs:
           cat "Frameworks/Versions/versions.json" 2>/dev/null || true
 
       - name: XcodeGen + 出未签名 IPA
+        id: s20
         if: always()
         run: |
-          brew install xcodegen
+          command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
           xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
             -configuration Release -sdk iphoneos -derivedDataPath build \
@@ -215,6 +285,7 @@ jobs:
 
       # 门禁 2：体积。壳约 2MB，带内置运行时约 14MB。
       - name: 门禁 · IPA 体积
+        id: gate_size
         if: always() && env.AOT_ON == '1'
         run: |
           set -u
@@ -231,6 +302,7 @@ jobs:
       # 证据回写：四项证据 + 关键日志尾巴写成 ci-evidence/<ver>-run<id>.md 提交回仓库。
       # 不上传公网 pastebin：IPA 里有游戏运行时，不该出现在匿名可访问的地方。
       - name: 证据回写仓库
+        id: s21
         if: always()
         run: |
           set -u
@@ -266,6 +338,15 @@ jobs:
             echo
             echo "## 5. stubs.log 末 20 行"
             tail -20 "pipeline/build/${MC_VER}/stubs.log" 2>/dev/null || echo "<no log>"
+            echo
+            echo "## 6. 裁决"
+            if [ "${AOT_ON}" != "1" ]; then
+              echo "verdict: SHELL_ONLY (aot=0，本次只是编译冒烟，不作为交付)"
+            elif [ -f "MobiLite-${MC_VER}-unsigned.ipa" ] && [ "$(wc -c < "MobiLite-${MC_VER}-unsigned.ipa" | tr -d ' ')" -ge 8000000 ]; then
+              echo "verdict: UNKNOWN_UNTIL_GATES (包够大，但门禁结果见 workflow 结论)"
+            else
+              echo "verdict: FAILED_NO_RUNTIME (AOT 没把运行时放进包，或金丝雀就没过)"
+            fi
           } > "$F"
           echo "evidence lines: $(wc -l < "$F" | tr -d ' ')"
           git config user.name  "mobi-evidence"
@@ -276,8 +357,10 @@ jobs:
           git push || echo "::warning::证据回写被拒（分支保护？），请人工下载 artifact"
 
       # 直接把 IPA 放到 Release，手机点链接就能下，不用进 Actions 找 artifact。
+      # 只有运行时验过的包才发布；空壳/半成品绝不进 Release，避免"看起来成功了"。
       - name: 发布 IPA 到 Release
-        if: always()
+        id: s22
+        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -297,6 +380,7 @@ jobs:
       # 72 小时后自动删；两条链接写进 ci-evidence/<ver>-run<id>.link.txt 和 Release notes，
       # 她读仓库就能原样转给用户，用户点一下直接下，不经过 GitHub 页面。
       - name: 源码 zip（HEAD 快照，存档用）
+        id: s23
         if: always()
         run: |
           set -u
@@ -306,7 +390,8 @@ jobs:
           unzip -l "MobiLite-${MC_VER}-src.zip" | grep -E "build-ipa.yml|build-version.sh|MobiEGL.m" || true
 
       - name: 临时直链（IPA + 源码，72 小时后自动失效）
-        if: always()
+        id: s24
+        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -354,6 +439,7 @@ jobs:
       # 另一端用仓库读接口取回、按 SHA256 拼回原件，再从聊天侧重新分发。
       # 代价是每轮约 14MB 仓库增长，跑几轮就该清一次历史。
       - name: 分片入仓（GitHub 当传输通道）
+        id: s25
         if: always()
         run: |
           set -u
@@ -361,7 +447,8 @@ jobs:
           mkdir -p _ci_out/ipa
           IPA="MobiLite-${MC_VER}-unsigned.ipa"
           SRC="MobiLite-${MC_VER}-src.zip"
-          if [ -f "$IPA" ]; then
+          VERIFIED="${{ env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success' }}"
+          if [ -f "$IPA" ] && [ "$VERIFIED" = "true" ]; then
             split -b 700000 "$IPA" _ci_out/ipa/part-
             shasum -a 256 "$IPA" | cut -d' ' -f1 > _ci_out/ipa/SHA256
             wc -c < "$IPA" | tr -d ' ' > _ci_out/ipa/BYTES
@@ -376,6 +463,7 @@ jobs:
           git push || echo "::warning::分片回写被拒（分支保护？）"
 
       - name: 上传产物
+        id: s26
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -387,3 +475,57 @@ jobs:
             pipeline/build/**/*.log
             **/probe-result.txt
           if-no-files-found: warn
+      # 手机上看不了 Actions 页面，所以把每一步的 outcome 写成仓库文件；
+      # 谁红了、红在哪个 id，一行都不用猜。
+      - name: 步骤结论台账
+        id: ledger
+        if: always()
+        run: |
+          set -u
+          F="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.steps.md"
+          {
+            echo "# steps · ${MC_VER} · run ${GITHUB_RUN_ID}"
+            echo
+            echo "| id | step | outcome |"
+            echo "|---|---|---|"
+            echo "| s01 | actions/checkout@v4 | ${{ steps.s01.outcome }} |"
+            echo "| s02 | 参数回声（证明这次跑的是哪套输入） | ${{ steps.s02.outcome }} |"
+            echo "| s03 | 前置自检（廉价，先判必死项） | ${{ steps.s03.outcome }} |"
+            echo "| s04 | ObjC/Swift 编译冒烟（AOT 之前） | ${{ steps.s04.outcome }} |"
+            echo "| s05 | JDK 21（跑 JvmDowngrader / 下载脚本） | ${{ steps.s05.outcome }} |"
+            echo "| s06 | 记住 JDK 21 的路径 | ${{ steps.s06.outcome }} |"
+            echo "| s07 | JDK 8（Zulu 才有 macOS arm64 的 8；失败也不许停整条链） | ${{ steps.s07.outcome }} |"
+            echo "| s08 | 还原 JAVA_HOME 到 JDK 21（并记下 JRE8 的真实位置） | ${{ steps.s08.outcome }} |"
+            echo "| s09 | Gradle（version-build 没有 wrapper，CI 里现生成） | ${{ steps.s09.outcome }} |"
+            echo "| s10 | 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用） | ${{ steps.s10.outcome }} |"
+            echo "| s11 | 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里） | ${{ steps.s11.outcome }} |"
+            echo "| s12 | 拉 JvmDowngrader | ${{ steps.s12.outcome }} |"
+            echo "| s13 | 拉官方客户端 | ${{ steps.s13.outcome }} |"
+            echo "| s14 | 生成 API 桩包（java.awt / javax.swing 的缺口） | ${{ steps.s14.outcome }} |"
+            echo "| s15 | 把官方 version.json 放进版本目录（App 内下载 assets 要用） | ${{ steps.s15.outcome }} |"
+            echo "| s16 | 全量降级到 52 | ${{ steps.s16.outcome }} |"
+            echo "| s17 | 验一遍（全 52、能加载） | ${{ steps.s17.outcome }} |"
+            echo "| aot_canary | AOT 金丝雀（narrow，分钟级） | ${{ steps.aot_canary.outcome }} |"
+            echo "| s18 | 清掉金丝雀产物 | ${{ steps.s18.outcome }} |"
+            echo "| s19 | MobiVM AOT（真编版本二进制） | ${{ steps.s19.outcome }} |"
+            echo "| gate_runtime | 门禁 · 必须有内置运行时 | ${{ steps.gate_runtime.outcome }} |"
+            echo "| s20 | XcodeGen + 出未签名 IPA | ${{ steps.s20.outcome }} |"
+            echo "| gate_size | 门禁 · IPA 体积 | ${{ steps.gate_size.outcome }} |"
+            echo "| s21 | 证据回写仓库 | ${{ steps.s21.outcome }} |"
+            echo "| s22 | 发布 IPA 到 Release | ${{ steps.s22.outcome }} |"
+            echo "| s23 | 源码 zip（HEAD 快照，存档用） | ${{ steps.s23.outcome }} |"
+            echo "| s24 | 临时直链（IPA + 源码，72 小时后自动失效） | ${{ steps.s24.outcome }} |"
+            echo "| s25 | 分片入仓（GitHub 当传输通道） | ${{ steps.s25.outcome }} |"
+            echo "| s26 | 上传产物 | ${{ steps.s26.outcome }} |"
+            echo
+            echo "## 编译冒烟末 40 行（若有）"
+            tail -40 ci-log/compile-smoke.log 2>/dev/null || echo "<no compile-smoke.log>"
+          } > "$F"
+          cat "$F"
+          if grep -q "| failure |" "$F"; then echo "::error::有步骤失败，红色步骤见 $F"; fi
+          git config user.name  "mobi-evidence"
+          git config user.email "evidence@local"
+          git add "$F"
+          git diff --cached --quiet && exit 0
+          git commit -m "ci: step ledger ${GITHUB_RUN_ID}"
+          git push || echo "::warning::台账回写被拒"
