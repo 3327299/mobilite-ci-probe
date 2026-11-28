@@ -1,0 +1,8 @@
+<config>
+    <executableName>ProbeRuntime</executableName>
+    <mainClass>com.mobilite.probe.ProbeMain</mainClass>
+    <forceLinkClasses>
+        <pattern>com.mobilite.probe.**</pattern>
+    </forceLinkClasses>
+    <frameworks><framework>Foundation</framework></frameworks>
+</config>

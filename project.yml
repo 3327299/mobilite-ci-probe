@@ -1,0 +1,124 @@
+name: MobiLite
+options:
+  bundleIdPrefix: com.mobilite
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MobiLite:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      # GLFW/EGL glue. This used to be compiled only by probes/MobiProbe, which
+      # meant the framework's @NativeClass("MobiGLFW") had no ObjC class in the
+      # running app: glfwCreateWindow threw NSClassFromString(nil) style errors.
+      - path: bridge/glfw-ios
+      - path: Assets.xcassets
+        buildPhase: resources
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.mobilite.launcher
+      PRODUCT_NAME: MobiLite
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      SWIFT_VERSION: "5.9"
+      MARKETING_VERSION: "1.0.0"
+      CURRENT_PROJECT_VERSION: "1"
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_CFBundleDisplayName: MobiLite
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+      INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
+      INFOPLIST_KEY_UIRequiredDeviceCapabilities: arm64
+      ENABLE_BITCODE: NO
+      # GLFWIos.m / MobiEGL.m 用 ARC（文件里有 __bridge 与 block 捕获）
+      CLANG_ENABLE_OBJC_ARC: YES
+      # 我们的壳要 dlopen 包内的版本二进制；这些二进制在构建阶段就被同一身份签掉
+      OTHER_LDFLAGS: "-Wl,-no_adhoc_codesign -ObjC -framework UIKit -framework OpenGLES -framework QuartzCore -framework Metal -framework GameController -Wl,-export_dynamic"
+
+    postBuildScripts:
+      # 1) 把 Frameworks/Versions 搬进 bundle，并逐个签版本二进制
+      - name: "Embed prebuilt AOT versions"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          SRC="${SRCROOT}/Frameworks/Versions"
+          DEST="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Frameworks/Versions"
+          if [ ! -d "${SRC}" ]; then
+            echo "warning: 没有 Frameworks/Versions，产物将没有任何可启动版本"
+            exit 0
+          fi
+          rm -rf "${DEST}"
+          mkdir -p "$(dirname "${DEST}")"
+          cp -R "${SRC}" "${DEST}"
+
+          # Keep only version dirs whose bundle passes verify_framework.py:
+          # real arm64 Mach-O plus both Info.plist files. robovmInstall's install()
+          # can die in the middle (bitcode_strip / dsymutil) and leave a shell that
+          # breaks the host build and the runtime.
+          VERIFY="${SRCROOT}/pipeline/scripts/verify_framework.py"
+          for V in "${DEST}"/*/; do
+            [ -d "${V}" ] || continue
+            if [ -f "${VERIFY}" ]; then
+              if python3 "${VERIFY}" "${V%/}" >/tmp/verify_$(basename "${V}").log 2>&1; then
+                echo "valid version: $(basename "${V}")"
+                continue
+              fi
+              echo "warning: $(basename "${V}") 未通过 verify_framework.py，移出 bundle"
+              sed -n '1,5p' /tmp/verify_$(basename "${V}").log
+              rm -rf "${V}"
+            else
+              BIN=$(find "${V}" -type f -name "GameRuntime" 2>/dev/null | head -1)
+              if [ -z "${BIN}" ] || ! file "${BIN}" | grep -q "arm64"; then
+                echo "warning: $(basename "${V}") 没有可用的 arm64 二进制，移出 bundle"
+                rm -rf "${V}"
+              else
+                echo "valid version: $(basename "${V}") (verify script missing, file(1) check only)"
+              fi
+            fi
+          done
+
+          IDENT="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          if [ -z "${IDENT}" ] || [ "${IDENT}" = "-" ]; then
+            echo "warning: 无签名身份，版本二进制将保持未签名；装设备前必须整包重签"
+            exit 0
+          fi
+          N=0
+          while IFS= read -r f; do
+            if codesign --force --timestamp=none --sign "${IDENT}" "$f" >/dev/null 2>&1; then
+              N=$((N+1))
+            else
+              echo "warning: 签名失败，跳过 ${f#"${DEST}"/}"
+            fi
+          done < <(find "${DEST}" -type f \( -name "GameRuntime" -o -name "*.dylib" -o -name "*.so" \))
+          echo "embedded versions: $(ls -1 "${DEST}" | wc -l | tr -d ' ') · signed binaries: ${N} · identity: ${IDENT}"
+
+      # 2) Info.plist 补齐文件共享 + 可配置的微软客户端 ID
+      - name: "Inject Info.plist keys"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          PLIST="${BUILT_PRODUCTS_DIR}/${INFOPLIST_PATH}"
+          [ -f "${PLIST}" ] || exit 0
+          for kv in UIFileSharingEnabled:true LSSupportsOpeningDocumentsInPlace:true; do
+            k="${kv%%:*}"; v="${kv##*:}"
+            /usr/libexec/PlistBuddy -c "Delete :$k" "${PLIST}" >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :$k bool $v" "${PLIST}"
+          done
+          # 自己注册的 Azure 应用 ID（可选），没设就用代码里的默认值
+          if [ -n "${MOBILITE_MS_CLIENT_ID:-}" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :MobiLiteMSClientID" "${PLIST}" >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :MobiLiteMSClientID string ${MOBILITE_MS_CLIENT_ID}" "${PLIST}"
+          fi
+          echo "plist ok: UIFileSharingEnabled=$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "${PLIST}")"
+
+      # 3) 产物自检：没有版本清单就提示，不静默
+      - name: "Verify bundle"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          APP="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}"
+          V="${APP}/Frameworks/Versions"
+          if [ -d "${V}" ]; then
+            echo "versions: $(ls -1 "${V}" | tr '\n' ' ')"
+            [ -f "${V}/versions.json" ] || echo "warning: 缺 versions.json，启动器会退化成目录扫描（版本不可启动）"
+          fi
+          echo "bundle: $(du -sh "${APP}" | awk '{print $1}')"

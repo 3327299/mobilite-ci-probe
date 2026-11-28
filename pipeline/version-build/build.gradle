@@ -1,0 +1,82 @@
+// ============================================================
+// 单个版本的 AOT 构建工程（MobiVM）
+//
+// 这不是给玩家跑的东西，是 CI 上用来把一个 Minecraft 版本
+// 编译成 iOS 原生二进制的工装。
+//
+// 用法（由 scripts/build-version.sh 调用）：
+//   ./gradlew createIPA -PversionID=1.21.4 -PaotInput=/abs/path/aot-input -PoutDir=/abs/path/out
+//
+// ⚠️ 校准点：MobiVM 插件的任务名（createIPA / createFramework / launchIOSDevice）
+//    与属性名随版本变化，先 `./gradlew tasks` 看一眼再定。
+// ============================================================
+
+// 版本默认 3.0.1，不是 2.3.26。理由（实测，不是猜）：
+//   拿 1.21.4 client.jar 的全部常量池引用去比运行时类表，
+//   2.3.26 缺 209 个类，其中 108 个是 java.nio.file / java.time / java.util.stream /
+//   java.util.function / java.util.Optional 这种"一跑就用到"的热路径；
+//   同样的扫描换成 3.0.1 只缺 84 个，且**全在冷路径**（AWT / Swing / JMX / JFR / sound）。
+//   也就是说：javafx 那批 API 在 3.x 的 rt 里是有的，2.3.26 没有。
+//   需要回退时：-ProbovmVersion=2.3.26（或环境变量 ROBOVM_VERSION）
+ext.robovmVersion = project.findProperty('robovmVersion') ?: '3.0.1'
+
+buildscript {
+    repositories {
+        mavenCentral()
+        maven { url 'https://oss.sonatype.org/content/repositories/snapshots' }
+    }
+    dependencies {
+        classpath "com.mobidevelop.robovm:robovm-gradle-plugin:${robovmVersion}"
+    }
+}
+
+apply plugin: 'java'
+apply plugin: 'robovm'
+
+repositories {
+    mavenCentral()
+    maven { url 'https://oss.sonatype.org/content/repositories/snapshots' }
+}
+
+
+dependencies {
+    implementation "com.mobidevelop.robovm:robovm-rt:${robovmVersion}"
+    // @NativeClass / @Method 这两个注解在 robovm-objc 里，rt 里没有（2.3.26 实测）
+    implementation "com.mobidevelop.robovm:robovm-objc:${robovmVersion}"
+    implementation "com.mobidevelop.robovm:robovm-cocoatouch:${robovmVersion}"
+    // 降级后的 MC + 桥接 jar 由 -PaotInput 指过来，运行时用 fileTree 吃进去
+    if (project.hasProperty('aotInput')) {
+        implementation fileTree(dir: project.property('aotInput'), include: ['*.jar'])
+    }
+}
+
+// AOT 目标必须是 Java 8 字节码（52），这是 MobiVM 的硬约束
+tasks.withType(JavaCompile).configureEach {
+    sourceCompatibility = '1.8'
+    targetCompatibility = '1.8'
+    options.encoding = 'UTF-8'
+    options.release = 8          // 用 --release 8，别让 JDK 21 的 API 混进来
+}
+
+robovm {
+    // 配置文件：窄口径和全量各一份，由 -ProbovmConfig 指定
+    if (project.hasProperty('robovmConfig')) {
+        configFile = file(project.property('robovmConfig'))
+    }
+}
+
+// 把产物拷到壳的 Frameworks/Versions/<id>/
+task stageToLauncher(type: Copy) {
+    doFirst {
+        def id = project.findProperty('versionID')
+        def out = project.findProperty('outDir')
+        if (!id || !out) throw new GradleException("需要 -PversionID 与 -PoutDir")
+    }
+    from("$buildDir/robovm") {
+        include '**/*.dylib'
+        include '**/*.framework/**'
+        include '**/*.xcframework/**'
+    }
+    into project.hasProperty('outDir') ? project.property('outDir') : "$buildDir/out"
+    includeEmptyDirs = false
+}

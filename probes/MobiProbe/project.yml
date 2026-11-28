@@ -1,0 +1,32 @@
+name: MobiProbe
+options:
+  bundleIdPrefix: com.mobilite
+  deploymentTarget:
+    iOS: "14.0"
+targets:
+  MobiProbe:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: GLFWIos.m
+      - path: Frameworks          # 放 libmobileglues.dylib / libEGL 等，没有也能编
+        optional: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobilite.probe
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge.h
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        OTHER_LDFLAGS: ["-ObjC", "-framework", "Foundation", "-framework", "UIKit",
+                        "-framework", "QuartzCore", "-framework", "OpenGLES"]
+        # 没有 GL 翻译器时用系统 GLES 兜底，探针 B 只画纯色，不需要 GL3
+    info:
+      path: Info.plist
+      properties:
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false

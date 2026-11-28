@@ -1,0 +1,19 @@
+ext.robovmVersion = '3.0.1'
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath "com.mobidevelop.robovm:robovm-gradle-plugin:${robovmVersion}" }
+}
+apply plugin: 'java'
+apply plugin: 'robovm'
+
+dependencies {
+    implementation "com.mobidevelop.robovm:robovm-rt:${robovmVersion}"
+    implementation "com.mobidevelop.robovm:robovm-cocoatouch:${robovmVersion}"
+}
+tasks.withType(JavaCompile).configureEach {
+    sourceCompatibility = '1.8'
+    targetCompatibility = '1.8'
+}
+robovm {
+    // 产物形态见 robovm.xml 的 targetType
+}

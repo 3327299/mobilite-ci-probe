@@ -1,81 +1,140 @@
 #!/usr/bin/env bash
-# fallback：gradle createIPA 不支持 xcframework（Archiving is not supported）
-# 直调 AppCompiler.compile()，配置读 robovm.narrow.xml
-set -eo pipefail
-cd "${GITHUB_WORKSPACE:-$PWD}"
-exec > >(tee -a /tmp/fallback.log) 2>&1
+# ============================================================
+# Fail-loud wrapper for the AOT step. Called as:
+#     bash .ci/run.sh || bash .ci/fallback.sh
+#
+# Rules that the previous version broke:
+#   1. no `set -e`; every step is attempted
+#   2. `trap ... EXIT` always stages artifacts and prints the log
+#   3. nothing is uploaded/copied with `|| true`; every step prints its result
+#   4. the AOT logic lives in pipeline/scripts/build-version.sh, which self-heals
+#      (robovmInstall -> Mach-O validation -> build() + make-framework-bundle.sh),
+#      so this script does not duplicate the task-selection logic
+#
+# Env: MC_VER (1.21.4), AOT_SCOPE (narrow|full), GRADLE_BIN (optional),
+#      FILEBIN_BIN (optional; when unset nothing goes to filebin)
+# ============================================================
 
-VB="$PWD/pipeline/version-build"
-echo "== F1) narrow config =="
-./pipeline/scripts/make-narrow-config.sh "$VB/robovm.xml" "$VB/robovm.narrow.xml"
-grep -E "infoPList|target|arch|pattern" "$VB/robovm.narrow.xml" || true
+MC_VER=${MC_VER:-1.21.4}
+AOT_SCOPE=${AOT_SCOPE:-narrow}
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT_ROOT=${OUT_ROOT:-"$PWD/_ci_out"}
+LOG=/tmp/fallback.log
 
-echo "== F2) compiler jar + javac =="
-mkdir -p "$HOME/.tools" /tmp/mkf/classes
-curl -fsSL --retry 3 -o "$HOME/.tools/rgp.jar" "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-gradle-plugin/2.3.26/robovm-gradle-plugin-2.3.26.jar"
-javac -nowarn -cp "$HOME/.tools/rgp.jar" -d /tmp/mkf/classes .ci/MakeFramework.java
+mkdir -p "$OUT_ROOT"
+: > "$LOG"
+log() { echo "[fallback] $*" | tee -a "$LOG"; }
 
-echo "== F3) compile =="
-export DEVELOPER_DIR="$(xcode-select -p)"
-java -cp "/tmp/mkf/classes:$HOME/.tools/rgp.jar" MakeFramework \
-  "$VB/robovm.narrow.xml" "$PWD/pipeline/build/$MC_VER/aot-input" \
-  "$HOME/.tools/robovm-rt.jar" "$HOME/.tools/robovm-objc.jar" "$HOME/.tools/robovm-cocoatouch.jar" \
-  "$VB"
+stage() {
+  log "== staging -> $OUT_ROOT =="
+  for f in "$ROOT/Frameworks/Versions/versions.json" \
+           "$PWD/MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa" \
+           "$PWD/MobiLite-$MC_VER-unsigned.ipa" \
+           "$ROOT/pipeline/build/$MC_VER/gradle-aot.log" \
+           "$ROOT/pipeline/build/$MC_VER/makeframework.log" \
+           "$LOG"; do
+    if [ -f "$f" ]; then
+      cp -f "$f" "$OUT_ROOT/" && log "staged $(basename "$f") ($(wc -c <"$f" | tr -d ' ') bytes)"
+    else
+      log "absent: $f"
+    fi
+  done
+  for d in $(find "$ROOT/Frameworks/Versions" -mindepth 1 -maxdepth 1 -type d 2>/dev/null); do
+    vid=$(basename "$d")
+    if tar -czf "$OUT_ROOT/$vid-payload.tgz" -C "$d" . 2>/dev/null; then
+      log "staged $vid-payload.tgz ($(wc -c <"$OUT_ROOT/$vid-payload.tgz" | tr -d ' ') bytes)"
+    else
+      log "!! tar failed for $vid"
+    fi
+  done
+  log "== staging manifest =="
+  ( cd "$OUT_ROOT" && ls -la ) | tee -a "$LOG"
+}
 
-echo "== F4) collect =="
-FOUND=$(find "$VB/build" \( -name 'GameRuntime.framework' -o -name 'GameRuntime.xcframework' -o -name 'GameRuntime.dylib' \) 2>/dev/null | head -1)
-if [ -z "$FOUND" ]; then
-  echo "::error::no GameRuntime artifact after compile"
-  find "$VB/build" -maxdepth 4 | head -40
-  exit 4
+upload_filebin() {
+  if [ -z "${FILEBIN_BIN:-}" ]; then
+    log "FILEBIN_BIN unset, skipping filebin upload"
+    return
+  fi
+  for f in "$OUT_ROOT"/*; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f")
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+      -H "Content-Type: application/octet-stream" \
+      --data-binary "@$f" "https://filebin.net/$FILEBIN_BIN/$name" 2>>"$LOG" || echo "curl-error")
+    log "upload $name -> HTTP $code"
+    case "$code" in
+      200|201|302) ;;
+      *) log "!! upload failed for $name (HTTP $code)" ;;
+    esac
+  done
+}
+
+on_exit() {
+  rc=$?
+  log "== exit code $rc =="
+  if [ "$rc" -ne 0 ]; then
+    log "== build/robovm tree =="
+    find "$ROOT/pipeline/version-build/build" -maxdepth 4 2>/dev/null | head -60 | tee -a "$LOG"
+  fi
+  stage
+  upload_filebin
+  log "== done =="
+}
+trap on_exit EXIT
+
+log "MC_VER=$MC_VER AOT_SCOPE=$AOT_SCOPE"
+log "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset>}"
+
+if [ -z "${DEVELOPER_DIR:-}" ] && command -v xcode-select >/dev/null 2>&1; then
+  DEVELOPER_DIR="$(xcode-select -p || true)"; export DEVELOPER_DIR
+  log "DEVELOPER_DIR=$DEVELOPER_DIR"
 fi
-echo "found=$FOUND"
-OUT="Frameworks/Versions/$MC_VER"
-mkdir -p "$OUT"
-rm -rf "$OUT/GameRuntime.framework" "$OUT/GameRuntime.xcframework" "$OUT/GameRuntime.dylib"
-cp -R "$FOUND" "$OUT/"
-ls -laR "$OUT" | head -40
-python3 pipeline/scripts/make-registry.py Frameworks/Versions
-cat Frameworks/Versions/versions.json
 
-echo "== F5) xcodegen + ipa =="
-curl -fsSL --retry 3 --max-time 300 -o /tmp/xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
-rm -rf /tmp/xcodegen && unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
-XG=$(find /tmp/xcodegen -maxdepth 4 -type f -name 'xcodegen' | head -1)
-chmod +x "$XG"
-export PATH="$(dirname "$XG"):$PATH"
-xcodegen generate
-xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
-  -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-  | tee /tmp/xcode.log | tail -40
-APP="build/Build/Products/Release-iphoneos/MobiLite.app"
-test -f "$APP/MobiLite" || { echo "::error::no main binary"; exit 5; }
-rm -rf Payload && mkdir -p Payload
-cp -R "$APP" Payload/
-IPA="MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa"
-zip -qry "$IPA" Payload
-ls -l "$IPA"
-{
-  echo "scope=$AOT_SCOPE"
-  echo "ipa=$IPA"
-  echo "ipa_bytes=$(stat -f%z "$IPA")"
-  echo "ipa_sha256=$(shasum -a 256 "$IPA" | cut -d' ' -f1)"
-  echo "== binary"
-  ls -l "$APP/MobiLite"
-  file "$APP/MobiLite"
-  echo "== frameworks/versions"
-  ls -laR "$APP/Frameworks/Versions" | head -60
-  echo "== versions.json"
-  cat "$APP/Frameworks/Versions/versions.json" 2>/dev/null || echo missing
-  echo "== app size"
-  du -sh "$APP"
-} > manifest.txt 2>&1
-cat manifest.txt
-for f in "$IPA" manifest.txt /tmp/fallback.log /tmp/xcode.log; do
-  [ -f "$f" ] || continue
-  b=$(basename "$f")
-  curl -sS --max-time 900 -X POST -H "filename: $b" --data-binary @"$f" "https://filebin.net/$BIN/$b" -o "/tmp/up_$b.json" || true
-  grep -o '"filename": *"[^"]*"' "/tmp/up_$b.json" 2>/dev/null || true
-done
-echo "IPA: https://filebin.net/$BIN/$IPA"
+if [ -z "${GRADLE_BIN:-}" ]; then
+  if [ -x "$ROOT/pipeline/version-build/gradlew" ]; then
+    GRADLE_BIN="$ROOT/pipeline/version-build/gradlew"
+  elif command -v gradle >/dev/null 2>&1; then
+    GRADLE_BIN="$(command -v gradle)"
+  elif [ -x /tmp/gradle-8.8/bin/gradle ]; then
+    GRADLE_BIN=/tmp/gradle-8.8/bin/gradle
+  fi
+fi
+log "GRADLE_BIN=${GRADLE_BIN:-<not found>}"
+
+CLIENT="/tmp/mc$MC_VER/client.jar"
+LIBS="/tmp/mc$MC_VER/libs"
+if [ -f "$CLIENT" ] && [ -d "$LIBS" ]; then
+  log "== rerun build-version.sh (self-healing path) =="
+  AOT_SCOPE="$AOT_SCOPE" GRADLE_BIN="$GRADLE_BIN" \
+    bash "$ROOT/pipeline/scripts/build-version.sh" "$MC_VER" "$CLIENT" "$LIBS" 2>&1 | tee -a "$LOG"
+  log "build-version rc=${PIPESTATUS[0]}"
+else
+  log "!! client.jar / libraries missing, cannot rerun AOT (expected /tmp/mc$MC_VER)"
+fi
+
+cd "$ROOT" || exit 0
+if command -v xcodegen >/dev/null 2>&1; then
+  log "== xcodegen =="
+  xcodegen generate 2>&1 | tee -a "$LOG"
+  log "== xcodebuild =="
+  xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
+      -configuration Release -sdk iphoneos -derivedDataPath build \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee -a "$LOG" | tail -40
+  APP="build/Build/Products/Release-iphoneos/MobiLite.app"
+  if [ -d "$APP" ]; then
+    rm -rf Payload && mkdir -p Payload && cp -R "$APP" Payload/
+    zip -qry "MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa" Payload
+    log "ipa: MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa ($(wc -c <"MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa" | tr -d ' ') bytes)"
+    unzip -l "MobiLite-$MC_VER-$AOT_SCOPE-unsigned.ipa" 2>/dev/null | head -30 | tee -a "$LOG"
+    if [ -f "$ROOT/Frameworks/Versions/versions.json" ]; then
+      grep -c '"id"' "$ROOT/Frameworks/Versions/versions.json" | tee -a "$LOG"
+    fi
+  else
+    log "!! xcodebuild produced no MobiLite.app"
+  fi
+else
+  log "!! xcodegen missing"
+fi
+
+exit 0

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  MobiVM 2.3.26 (robovm-gradle-plugin 2.3.26) 的 AOT 配置。
+
+  已对照 2.3.26 编译器源码逐项核对过的元素：
+    <os>ios</os>               目标平台
+    <arch>arm64</arch>         真机架构（模拟器另加 arm64-simulator / x86_64）
+    <target>xcframework</target> 产出 .xcframework
+    <infoPList>Info.plist</infoPList>  FrameworkTarget 强制要求，缺失直接抛
+                                  IllegalArgumentException: Frameworks must have a Info.plist file
+
+  注意：2.3.26 的 Config 里没有 <headers> / <modulemap> 元素（simpleframework 解析时
+  会抛 ElementException）。头文件与 modulemap 暴露给 Swift 是后续单独步骤，
+  不在本配置里声明。
+
+  另一个坑：依赖没 link 进来会在调用时 EXC_BAD_ACCESS，表现不像
+  NoClassDefFoundError，所以 forceLinkClasses 宁可先宽后窄。
+-->
+<config>
+    <os>ios</os>
+    <arch>arm64</arch>
+    <target>xcframework</target>
+
+    <executableName>GameRuntime</executableName>
+    <mainClass>com.mobilite.game.MobiLiteGame</mainClass>
+
+    <!-- FrameworkTarget 强制要求 Info.plist（源码实测 2.3.26：缺失直接抛
+         IllegalArgumentException: Frameworks must have a Info.plist file）。
+         路径相对本 xml 所在目录解析。 -->
+    <infoPList>Info.plist</infoPList>
+
+    <forceLinkClasses>
+        <pattern>com.mobilite.game.**</pattern>
+        <!-- 接整份 MC：8956 类全编，runner 内存/时间都要留足；
+             想先跑通窄口径，就把下面两条注释掉，只留 com.mobilite.game.** 和入口类 -->
+        <pattern>net.minecraft.**</pattern>
+        <pattern>com.mojang.**</pattern>
+        <!-- 桥接层：lwjgl 的 JNI 实现已经从输入 jar 里剔掉，换成我们自己的同名类，
+             不 force-link 的话 tree shaker 会把这些"看起来没人用"的类摇掉 -->
+        <pattern>org.lwjgl.**</pattern>
+        <!-- LWJGL 的类被自写 GLFW 桥接顶掉，别整体 link 进来 -->
+    </forceLinkClasses>
+
+    <frameworks>
+        <framework>Foundation</framework>
+        <framework>UIKit</framework>
+        <framework>OpenGLES</framework>
+        <framework>QuartzCore</framework>
+        <framework>CoreGraphics</framework>
+        <framework>GameController</framework>
+    </frameworks>
+
+    <resources>
+        <resource>
+            <directory>src/main/resources</directory>
+        </resource>
+    </resources>
+</config>

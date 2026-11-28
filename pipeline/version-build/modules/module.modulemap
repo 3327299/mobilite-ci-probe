@@ -1,0 +1,5 @@
+framework module GameRuntime {
+    umbrella header "MobiLiteGame.h"
+    export *
+    module * { export * }
+}
