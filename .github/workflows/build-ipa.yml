@@ -138,11 +138,32 @@ jobs:
           done
           java -version 2>&1 | head -2
 
-      - name: Gradle（version-build 没有 wrapper，CI 里现生成）
+      # runner 上预装的 gradle 与 pipeline/version-build 的 build.gradle 不兼容
+      # （run 46154999887 在 s09 里 30 秒就退出，日志不可读），所以这里固定用 8.8（v24 验证过的版本），
+      # 并把失败行转成 ::error:: —— 匿名也能在 run 页读到，不用登录看日志。
+      - name: Gradle（固定 8.8；失败行转 annotation）
         id: s09
         run: |
-          command -v gradle >/dev/null || brew install gradle
-          cd pipeline/version-build && gradle wrapper --gradle-version 8.8 && cd ..
+          set -u
+          G="/tmp/gradle-8.8/bin/gradle"
+          if [ ! -x "$G" ]; then
+            curl -fsSL -o /tmp/gradle-8.8-bin.zip https://services.gradle.org/distributions/gradle-8.8-bin.zip
+            unzip -q /tmp/gradle-8.8-bin.zip -d /tmp
+          fi
+          echo "/tmp/gradle-8.8/bin" >> "$GITHUB_PATH"
+          "$G" --version | head -6
+          cd pipeline/version-build
+          set +e
+          "$G" wrapper --gradle-version 8.8 > /tmp/gradle-wrapper.log 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::gradle wrapper 失败 rc=$RC"
+            tail -20 /tmp/gradle-wrapper.log | while IFS= read -r l; do echo "::error::$l"; done
+            exit "$RC"
+          fi
+          tail -5 /tmp/gradle-wrapper.log
+          cd ..
 
       - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
         id: s10
