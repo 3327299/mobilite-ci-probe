@@ -4,9 +4,6 @@ name: Build MobiLite IPA (with 1.21.4 baked in)
 #   MobiVM 的 AOT 编译器把字节码 → LLVM IR → arm64，最后一步要靠 Xcode 的 clang/lipo，
 #   Linux 上没有这条路。所以「把版本内置进 IPA」这一步只能在 macOS runner 上做。
 on:
-  push:
-    branches: [ main ]
-    paths-ignore: [ 'artifacts/**', '_ci_logs/**', '*.md' ]
   workflow_dispatch:
     inputs:
       version:
@@ -27,28 +24,13 @@ jobs:
     runs-on: macos-15   # Xcode 16；要 iOS 26 SDK 得换更新的镜像
     timeout-minutes: 300
     env:
-      MC_VER: ${{ inputs.version || '1.21.4' }}
-      AOT_IN: ${{ inputs.aot || '0' }}
-      SCOPE_IN: ${{ inputs.scope || 'full' }}
-      ROBOVM_IN: ${{ inputs.robovm || '3.0.1' }}
+      MC_VER: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 解包 v30 源码（用户附件）
-        run: |
-          set -x
-          curl -fsSL --retry 5 --retry-all-errors --max-time 600 -o /tmp/src.zip "https://aka.doubaocdn.com/s/cJ7ZIiWFe6"
-          echo "zip bytes: $(wc -c < /tmp/src.zip)"
-          rm -rf /tmp/src && unzip -q /tmp/src.zip -d /tmp/src
-          ROOT=$(dirname "$(find /tmp/src -maxdepth 3 -type d -name Sources | head -1)")
-          echo "src root: $ROOT"
-          cp -R "$ROOT/." .
-          echo "---- v30 校验 ----"
-          echo "门禁命中: $(grep -cE '门禁|verify_framework' .github/workflows/build-ipa.yml)"
-          echo "2a2/StripDebug/soot: $(grep -cE '2a2|StripDebug|soot' pipeline/scripts/*.sh | tr '\n' ' ')"
-          bash -n pipeline/scripts/build-version.sh && echo "bash -n OK"
-
       # 先排编译错误：GLFWIos.m / MobiEGL.m / Swift 都是在这一步过的。
+      # 以前这个错误要等 AOT 跑完两小时才在最后一步冒出来，白烧配额。
+      # 没有 Frameworks/Versions 也能编过（postBuild 脚本只 warn 不失败）。
       - name: ObjC/Swift 编译冒烟（AOT 之前）
         run: |
           set -o pipefail
@@ -79,7 +61,7 @@ jobs:
 
       - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
         env:
-          ROBOVM_VERSION: ${{ env.ROBOVM_IN }}
+          ROBOVM_VERSION: ${{ inputs.robovm }}
         run: |
           mkdir -p "$HOME/.tools"
           for a in robovm-rt robovm-objc robovm-cocoatouch; do
@@ -91,7 +73,7 @@ jobs:
 
       - name: 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里）
         env:
-          ROBOVM_VERSION: ${{ env.ROBOVM_IN }}
+          ROBOVM_VERSION: ${{ inputs.robovm }}
         run: |
           if curl -fsSL -o "$HOME/.tools/robovm-bro-bridge.jar" \
              "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-bro-bridge/$ROBOVM_VERSION/robovm-bro-bridge-$ROBOVM_VERSION.jar"; then
@@ -132,21 +114,22 @@ jobs:
             echo "::warning::verify 没通过，AOT 前先看上面的类名"
 
       - name: MobiVM AOT（真编版本二进制）
-        if: env.AOT_IN == '1'
+        if: inputs.aot == '1'
         continue-on-error: true
         env:
-          AOT_SCOPE: ${{ env.SCOPE_IN }}
-          ROBOVM_VERSION: ${{ env.ROBOVM_IN }}
+          AOT_SCOPE: ${{ inputs.scope }}
+          ROBOVM_VERSION: ${{ inputs.robovm }}
         run: |
-          export JVD_JAR="$HOME/.tools/jvmdowngrader-all.jar"
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" 2>&1 | tee /tmp/aot-all.log
-          echo "AOT_RC=${PIPESTATUS[0]}"
+          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json"
 
       # 门禁 1：AOT 没产出运行时就不许打包。
+      # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包，
+      # 现在这一步直接红，省得再去猜。
       - name: 门禁 · 必须有内置运行时
-        if: always()
+        # aot=0 是"只出壳"的验证跑，本来就不该有运行时，跳过而不是判失败
+        if: inputs.aot == '1'
         env:
-          MC_VER: ${{ inputs.version || '1.21.4' }}
+          MC_VER: ${{ inputs.version }}
         run: |
           set -u
           D="Frameworks/Versions/$MC_VER"
@@ -181,9 +164,9 @@ jobs:
 
       # 门禁 2：体积。壳约 2MB，带内置运行时约 14MB。
       - name: 门禁 · IPA 体积
-        if: always()
+        if: always() && inputs.aot == '1'
         env:
-          MC_VER: ${{ inputs.version || '1.21.4' }}
+          MC_VER: ${{ inputs.version }}
         run: |
           set -u
           F="MobiLite-$MC_VER-unsigned.ipa"
@@ -196,25 +179,13 @@ jobs:
             exit 1
           fi
 
-      - name: 回传 filebin（取 IPA 用）
-        if: always()
-        run: |
-          set +e
-          BIN=https://filebin.net/mobilite-v30
-          for f in $(ls -1 *.ipa 2>/dev/null) /tmp/aot-all.log /tmp/xcode2.log; do
-            [ -f "$f" ] || continue
-            b=$(basename "$f")
-            code=$(curl -sS --max-time 900 -o /dev/null -w '%{http_code}' -X POST -H "filename: $b" --data-binary @"$f" "$BIN/$b")
-            echo "upload $b -> HTTP $code"
-          done
-
       - name: 上传产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MobiLite-${{ inputs.version || '1.21.4' }}
+          name: MobiLite-${{ inputs.version }}
           path: |
-            MobiLite-${{ inputs.version || '1.21.4' }}-unsigned.ipa
+            MobiLite-${{ inputs.version }}-unsigned.ipa
             Frameworks/Versions/versions.json
             _ci_out/**
             pipeline/build/**/*.log
