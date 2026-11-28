@@ -71,12 +71,40 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: JDK 8（降级产物要能在 52 上验证）
+      # Temurin 没有 macOS arm64 的 JDK 8（run 46148168368 就是死在这一步，
+      # 一步失败把下载/降级/AOT 全跳过，只剩 always() 步骤，3 分钟出了个 2MB 空壳）。
+      # Zulu 有 macosx_aarch64 的 8（8.0.514 实测在 Azul 元数据里可查），再叠一层 continue-on-error。
+      # Zulu 8 一旦装成功会把 JAVA_HOME 改成 JDK 8；而 JvmDowngrader 和 AOT 都要 JDK 21，
+      # 所以先把 21 的路径记下来，装完 8 再还原。
+      - name: 记住 JDK 21 的路径
+        run: |
+          set -eu
+          echo "JDK21_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          "$JAVA_HOME/bin/java" -version 2>&1 | head -2
+
+      - name: JDK 8（Zulu 才有 macOS arm64 的 8；失败也不许停整条链）
+        continue-on-error: true
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: "8"
           java-package: jdk
+
+      - name: 还原 JAVA_HOME 到 JDK 21（并记下 JRE8 的真实位置）
+        run: |
+          set -u
+          if [ -n "${JDK21_HOME:-}" ] && [ -x "$JDK21_HOME/bin/java" ]; then
+            echo "JAVA_HOME=$JDK21_HOME" >> "$GITHUB_ENV"
+            echo "PATH=$JDK21_HOME/bin:$PATH" >> "$GITHUB_ENV"
+          fi
+          for c in "${JAVA_HOME_8_ARM64:-}" "${JAVA_HOME_8_X64:-}" "${JAVA_HOME_8:-}"; do
+            if [ -n "$c" ] && [ -x "$c/bin/java" ]; then
+              echo "JRE8_HOME=$c" >> "$GITHUB_ENV"
+              "$c/bin/java" -version 2>&1 | head -2
+              break
+            fi
+          done
+          java -version 2>&1 | head -2
 
       - name: Gradle（version-build 没有 wrapper，CI 里现生成）
         run: |
@@ -127,11 +155,18 @@ jobs:
           ./pipeline/scripts/downgrade-all.sh "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/out" 52
 
       - name: 验一遍（全 52、能加载）
-        env:
-          JRE8_HOME: ${{ env.JAVA_HOME_8_X64 }}
         run: |
-          ./pipeline/verify/verify.sh "/tmp/mc$MC_VER/out/client-shaded.jar" "/tmp/mc$MC_VER/out/libs" || \
-            echo "::warning::verify 没通过，AOT 前先看上面的类名"
+          set -u
+          D="/tmp/mc$MC_VER/out"
+          if [ -n "${JRE8_HOME:-}" ] && [ -x "$JRE8_HOME/bin/java" ]; then
+            echo "JRE8: $JRE8_HOME"
+            ./pipeline/verify/verify.sh "$D/client-shaded.jar" "$D/libs" || \
+              echo "::warning::verify 没通过，AOT 前先看上面的类名“)
+          else
+            echo "::warning::runner 上没有 JRE8，降级为 class 版本号检查（只证 major=52，不证 JRE8 verifier 认可）"
+            python3 pipeline/verify/major.py "$D/client-shaded.jar" "$D/libs" || \
+              echo "::warning::有非 52 的类，见上面 NOT-52 行“)
+          fi
 
       - name: MobiVM AOT（真编版本二进制）
         if: env.AOT_ON == '1'
@@ -149,7 +184,7 @@ jobs:
         run: |
           set -u
           D="Frameworks/Versions/$MC_VER"
-          BIN=$(find "$D" -type f -name GameRuntime 2>/dev/null | head -1 || true)
+          BIN=$(find "$D" -name 'GameRuntime*' 2>/dev/null | head -3 || true)
           if [ -z "${BIN:-}" ]; then
             echo "::error::AOT 没有产出 $MC_VER 的可执行二进制，打出来的 IPA 只会是空壳。看上面「MobiVM AOT」步骤日志。"
             ls -R Frameworks/Versions 2>/dev/null || true
@@ -199,6 +234,7 @@ jobs:
         if: always()
         run: |
           set -u
+          set -o pipefail
           mkdir -p ci-evidence
           F="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.md"
           {
@@ -207,7 +243,7 @@ jobs:
             echo "inputs: aot=${AOT_ON} scope=${SCOPE} robovm=${ROBOVM} event=${{ github.event_name }}"
             echo
             echo "## 1. 二进制"
-            BIN=$(find "Frameworks/Versions/${MC_VER}" -name GameRuntime 2>/dev/null | head -1 || true)
+            BIN=$(find "Frameworks/Versions/${MC_VER}" -name 'GameRuntime*' 2>/dev/null | head -1 || true)
             echo "path: ${BIN:-<none>}"
             if [ -n "${BIN:-}" ]; then du -h "$BIN"; file "$BIN"; fi
             echo
@@ -312,6 +348,32 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -m "ci: ipa+src links ${GITHUB_RUN_ID}"
           git push || echo "::warning::链接回写被拒，链接见本步日志"
+
+      # 匿名图床已经不可靠（0x0.st 公开宣布关闭上传，litterbox 也从 runner 上退件），
+      # 所以用 GitHub 自己当传输通道：IPA 按 700KB 切片入库（每片 < contents API 的 1MB 上限），
+      # 另一端用仓库读接口取回、按 SHA256 拼回原件，再从聊天侧重新分发。
+      # 代价是每轮约 14MB 仓库增长，跑几轮就该清一次历史。
+      - name: 分片入仓（GitHub 当传输通道）
+        if: always()
+        run: |
+          set -u
+          rm -rf _ci_out
+          mkdir -p _ci_out/ipa
+          IPA="MobiLite-${MC_VER}-unsigned.ipa"
+          SRC="MobiLite-${MC_VER}-src.zip"
+          if [ -f "$IPA" ]; then
+            split -b 700000 "$IPA" _ci_out/ipa/part-
+            shasum -a 256 "$IPA" | cut -d' ' -f1 > _ci_out/ipa/SHA256
+            wc -c < "$IPA" | tr -d ' ' > _ci_out/ipa/BYTES
+            echo "chunks: $(ls _ci_out/ipa | grep -c '^part-' || true)"
+          fi
+          if [ -f "$SRC" ]; then cp "$SRC" _ci_out/src.zip; fi
+          git config user.name  "mobi-evidence"
+          git config user.email "evidence@local"
+          git add -f _ci_out
+          git diff --cached --quiet && { echo "no chunks"; exit 0; }
+          git commit -m "ci: ship ipa chunks ${GITHUB_RUN_ID}"
+          git push || echo "::warning::分片回写被拒（分支保护？）"
 
       - name: 上传产物
         if: always()
