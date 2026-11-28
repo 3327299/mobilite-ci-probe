@@ -161,11 +161,11 @@ jobs:
           if [ -n "${JRE8_HOME:-}" ] && [ -x "$JRE8_HOME/bin/java" ]; then
             echo "JRE8: $JRE8_HOME"
             ./pipeline/verify/verify.sh "$D/client-shaded.jar" "$D/libs" || \
-              echo "::warning::verify 没通过，AOT 前先看上面的类名“)
+              echo "::warning::verify 没通过，AOT 前先看上面的类名"
           else
             echo "::warning::runner 上没有 JRE8，降级为 class 版本号检查（只证 major=52，不证 JRE8 verifier 认可）"
             python3 pipeline/verify/major.py "$D/client-shaded.jar" "$D/libs" || \
-              echo "::warning::有非 52 的类，见上面 NOT-52 行“)
+              echo "::warning::有非 52 的类，见上面 NOT-52 行"
           fi
 
       - name: MobiVM AOT（真编版本二进制）
