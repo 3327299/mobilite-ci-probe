@@ -258,7 +258,7 @@ jobs:
       # GitHub 网页在手机上打不开、下不了 Release，所以给两条“临时直链”：
       #   ipa: 签名要用的未签名包
       #   src: 整份仓库的源码 zip（HEAD 快照，防她那边的沙箱被清掉）
-      # 72 小时后自动删；两条链接写进 ci-evidence/<ver>-run<id>.link.txt 和 Release notes,
+      # 72 小时后自动删；两条链接写进 ci-evidence/<ver>-run<id>.link.txt 和 Release notes，
       # 她读仓库就能原样转给用户，用户点一下直接下，不经过 GitHub 页面。
       - name: 源码 zip（HEAD 快照，存档用）
         if: always()
