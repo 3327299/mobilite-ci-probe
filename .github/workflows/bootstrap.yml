@@ -1,0 +1,71 @@
+name: Bootstrap v34 source (one shot, ubuntu, no macOS quota)
+
+# 用途：把这个仓库一次性同步成 MobiLite v34（源码唯一来源从此是 checkout）。
+# 为什么存在：另一端只能用"逐文件写"的 GitHub 接口，186 个文件写不全；
+# 而用户手机端网页打不开源码包。所以让 Actions 自己拉一次固定包、校验 sha256、
+# 写回仓库。跑完这个 workflow 自己会消失（提交里被删掉）。
+# 花的是 ubuntu 分钟，不占 macOS 配额。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉 v34 并校验 sha256
+        run: |
+          set -euo pipefail
+          URL="https://aka.doubaocdn.com/s/YSq0UHv9YK"
+          WANT="827d4a13f5ca0413329f850a47a9b34eaf400eff2252769ea1e466e880a41191"
+          curl -fsSL -o /tmp/src.zip "$URL"
+          GOT=$(sha256sum /tmp/src.zip | cut -d' ' -f1)
+          echo "sha256=$GOT"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::源码包 sha256 不符（预期 $WANT），停止"
+            exit 1
+          fi
+          ls -l /tmp/src.zip
+
+      - name: 覆盖工作树 + 清残留
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          unzip -q /tmp/src.zip -d /tmp/src
+          cp -R /tmp/src/MobiLite-v34/. .
+          # 历史残留：旧的第二个 workflow 和运行时补丁脚本
+          rm -f .github/workflows/build.yml .ci/patch_cjk.py \
+                .ci/patch_gradle.py .ci/patch_swift.py
+          # 自举脚本自己也删掉，避免被误触发
+          rm -f .github/workflows/bootstrap.yml
+          echo "--- 关键锚点 ---"
+          grep -c "门禁" .github/workflows/build-ipa.yml
+          grep -cE "2a2|StripDebug|soot" pipeline/scripts/*.sh || true
+          bash -n pipeline/scripts/build-version.sh && echo "bash -n ok"
+          ls -l bridge/glfw-ios/GLFWIos.m bridge/glfw-ios/MobiEGL.m
+
+      - name: 提交并回写仓库
+        run: |
+          set -euo pipefail
+          git config user.name  "mobili-bootstrap"
+          git config user.email "bootstrap@local"
+          git add -A
+          git diff --cached --stat | tail -6
+          if git diff --cached --quiet; then
+            echo "::notice::工作树与 v34 完全一致，无需提交"
+            exit 0
+          fi
+          git commit -m "bootstrap: import MobiLite v34 (sha256 827d4a13f5ca)"
+          git push
+
+      - name: 结果
+        run: |
+          echo "仓库现在是："
+          git ls-files | grep -E "patch_.*\.py|build\.yml$" || echo "残留=0"
+          git log --oneline -3
