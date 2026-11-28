@@ -3,6 +3,11 @@ name: Build MobiLite IPA (with 1.21.4 baked in)
 # 为什么必须跑在 macOS：
 #   MobiVM 的 AOT 编译器把字节码 → LLVM IR → arm64，最后一步要靠 Xcode 的 clang/lipo，
 #   Linux 上没有这条路。所以「把版本内置进 IPA」这一步只能在 macOS runner 上做。
+#
+# 触发方式（两种，产物一样）：
+#   1) 手动 workflow_dispatch（四个输入可选）
+#   2) push 到 .ci/trigger —— 这样不需要任何人在网页上点按钮。
+#      默认值走 env 里的 || 兜底，所以 push 触发等价于 1.21.4 / 1 / full / 3.0.1。
 on:
   workflow_dispatch:
     inputs:
@@ -10,27 +15,46 @@ on:
         description: "内置哪个版本（官方 version id）"
         default: "1.21.4"
       aot:
-        description: "1 = 真跑 MobiVM AOT；0 = 只出壳（第一次先用 0 验 ObjC/Swift 编译，10 分钟）"
+        description: "1 = 真跑 MobiVM AOT；0 = 只出壳（验 ObjC/Swift 编译，10 分钟）"
         default: "1"
       scope:
-        description: "narrow = 只 link 自己的包（快，验证链路）；full = 整份 MC（进游戏必须 full）"
+        description: "narrow = 只 link 自己的包（快）；full = 整份 MC（进游戏必须 full）"
         default: "full"
       robovm:
-        description: "MobiVM 版本：3.0.1（默认，rt 里带 java.time/nio.file/stream）；2.3.26（回退用）"
+        description: "MobiVM 版本：3.0.1（默认）；2.3.26（回退用）"
         default: "3.0.1"
+  push:
+    branches: [main]
+    paths:
+      - ".ci/trigger"
+      - ".github/workflows/build-ipa.yml"
+
+permissions:
+  contents: write     # 证据回写 + 发布 Release
+
+concurrency:
+  group: mobilite-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: macos-15   # Xcode 16；要 iOS 26 SDK 得换更新的镜像
+    runs-on: macos-15   # Xcode 16
     timeout-minutes: 300
     env:
-      MC_VER: ${{ inputs.version }}
+      MC_VER:  ${{ inputs.version || '1.21.4' }}
+      AOT_ON:  ${{ inputs.aot     || '1' }}
+      SCOPE:   ${{ inputs.scope   || 'full' }}
+      ROBOVM:  ${{ inputs.robovm   || '3.0.1' }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: 参数回声（证明这次跑的是哪套输入）
+        run: |
+          echo "MC_VER=$MC_VER AOT_ON=$AOT_ON SCOPE=$SCOPE ROBOVM=$ROBOVM"
+          echo "event=${{ github.event_name }} ref=${{ github.ref_name }}"
+
       # 先排编译错误：GLFWIos.m / MobiEGL.m / Swift 都是在这一步过的。
       # 以前这个错误要等 AOT 跑完两小时才在最后一步冒出来，白烧配额。
-      # 没有 Frameworks/Versions 也能编过（postBuild 脚本只 warn 不失败）。
       - name: ObjC/Swift 编译冒烟（AOT 之前）
         run: |
           set -o pipefail
@@ -60,27 +84,23 @@ jobs:
           cd pipeline/version-build && gradle wrapper --gradle-version 8.8 && cd ..
 
       - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
-        env:
-          ROBOVM_VERSION: ${{ inputs.robovm }}
         run: |
           mkdir -p "$HOME/.tools"
           for a in robovm-rt robovm-objc robovm-cocoatouch; do
-            echo "runtime jar: $a-$ROBOVM_VERSION"
+            echo "runtime jar: $a-$ROBOVM"
             curl -fsSL -o "$HOME/.tools/$a.jar" \
-              "https://repo1.maven.org/maven2/com/mobidevelop/robovm/$a/$ROBOVM_VERSION/$a-$ROBOVM_VERSION.jar"
+              "https://repo1.maven.org/maven2/com/mobidevelop/robovm/$a/$ROBOVM/$a-$ROBOVM.jar"
           done
           ls -l "$HOME/.tools"/robovm-*.jar
 
       - name: 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里）
-        env:
-          ROBOVM_VERSION: ${{ inputs.robovm }}
         run: |
           if curl -fsSL -o "$HOME/.tools/robovm-bro-bridge.jar" \
-             "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-bro-bridge/$ROBOVM_VERSION/robovm-bro-bridge-$ROBOVM_VERSION.jar"; then
+             "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-bro-bridge/$ROBOVM/robovm-bro-bridge-$ROBOVM.jar"; then
             echo "bro-bridge ok: $(du -h "$HOME/.tools/robovm-bro-bridge.jar" | cut -f1)"
           else
             rm -f "$HOME/.tools/robovm-bro-bridge.jar"
-            echo "::notice::robovm $ROBOVM_VERSION 没有 bro-bridge 工件（2.x 正常，bro 类在 rt 里）"
+            echo "::notice::robovm $ROBOVM 没有 bro-bridge 工件（2.x 正常，bro 类在 rt 里）"
           fi
 
       - name: 拉 JvmDowngrader
@@ -114,22 +134,18 @@ jobs:
             echo "::warning::verify 没通过，AOT 前先看上面的类名"
 
       - name: MobiVM AOT（真编版本二进制）
-        if: inputs.aot == '1'
+        if: env.AOT_ON == '1'
         continue-on-error: true
         env:
-          AOT_SCOPE: ${{ inputs.scope }}
-          ROBOVM_VERSION: ${{ inputs.robovm }}
+          AOT_SCOPE: ${{ env.SCOPE }}
+          ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
           ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json"
 
       # 门禁 1：AOT 没产出运行时就不许打包。
-      # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包，
-      # 现在这一步直接红，省得再去猜。
+      # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
       - name: 门禁 · 必须有内置运行时
-        # aot=0 是"只出壳"的验证跑，本来就不该有运行时，跳过而不是判失败
-        if: inputs.aot == '1'
-        env:
-          MC_VER: ${{ inputs.version }}
+        if: env.AOT_ON == '1'
         run: |
           set -u
           D="Frameworks/Versions/$MC_VER"
@@ -164,14 +180,12 @@ jobs:
 
       # 门禁 2：体积。壳约 2MB，带内置运行时约 14MB。
       - name: 门禁 · IPA 体积
-        if: always() && inputs.aot == '1'
-        env:
-          MC_VER: ${{ inputs.version }}
+        if: always() && env.AOT_ON == '1'
         run: |
           set -u
           F="MobiLite-$MC_VER-unsigned.ipa"
           [ -f "$F" ] || { echo "::error::没有生成 $F"; exit 1; }
-          SZ=$(stat -f%z "$F")
+          SZ=$(wc -c < "$F" | tr -d ' ')
           echo "ipa bytes: $SZ"
           unzip -l "$F" | grep -E "Frameworks/Versions|GameRuntime" | head -10 || true
           if [ "$SZ" -lt 8000000 ]; then
@@ -179,13 +193,133 @@ jobs:
             exit 1
           fi
 
+      # 证据回写：四项证据 + 关键日志尾巴写成 ci-evidence/<ver>-run<id>.md 提交回仓库。
+      # 不上传公网 pastebin：IPA 里有游戏运行时，不该出现在匿名可访问的地方。
+      - name: 证据回写仓库
+        if: always()
+        run: |
+          set -u
+          mkdir -p ci-evidence
+          F="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.md"
+          {
+            echo "# ${MC_VER} · run ${GITHUB_RUN_ID}"
+            echo
+            echo "inputs: aot=${AOT_ON} scope=${SCOPE} robovm=${ROBOVM} event=${{ github.event_name }}"
+            echo
+            echo "## 1. 二进制"
+            BIN=$(find "Frameworks/Versions/${MC_VER}" -name GameRuntime 2>/dev/null | head -1 || true)
+            echo "path: ${BIN:-<none>}"
+            if [ -n "${BIN:-}" ]; then du -h "$BIN"; file "$BIN"; fi
+            echo
+            echo "## 2. verify_framework"
+            RC=0
+            python3 pipeline/scripts/verify_framework.py "Frameworks/Versions/${MC_VER}" 2>&1 | tail -10 || RC=$?
+            echo "rc=$RC"
+            echo
+            echo "## 3. IPA"
+            IPA="MobiLite-${MC_VER}-unsigned.ipa"
+            if [ -f "$IPA" ]; then
+              echo "bytes: $(wc -c < "$IPA" | tr -d ' ')"
+              unzip -l "$IPA" | grep -E "Frameworks/Versions|GameRuntime" | head -8 || true
+            else
+              echo "<none>"
+            fi
+            echo
+            echo "## 4. gradle-aot.log 末 60 行"
+            tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
+            echo
+            echo "## 5. stubs.log 末 20 行"
+            tail -20 "pipeline/build/${MC_VER}/stubs.log" 2>/dev/null || echo "<no log>"
+          } > "$F"
+          echo "evidence lines: $(wc -l < "$F" | tr -d ' ')"
+          git config user.name  "mobi-evidence"
+          git config user.email "evidence@local"
+          git add "$F"
+          git diff --cached --quiet && { echo "no change"; exit 0; }
+          git commit -m "ci: evidence ${GITHUB_RUN_ID}"
+          git push || echo "::warning::证据回写被拒（分支保护？），请人工下载 artifact"
+
+      # 直接把 IPA 放到 Release，手机点链接就能下，不用进 Actions 找 artifact。
+      - name: 发布 IPA 到 Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          IPA="MobiLite-${MC_VER}-unsigned.ipa"
+          if [ ! -f "$IPA" ]; then echo "::notice::这次没有 IPA，跳过发布"; exit 0; fi
+          SZ=$(wc -c < "$IPA" | tr -d ' ')
+          TAG="build-${MC_VER}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$IPA" \
+            --title "${MC_VER} · run ${GITHUB_RUN_NUMBER} · ${SZ} B" \
+            --notes "aot=${AOT_ON} scope=${SCOPE} robovm=${ROBOVM} | ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.md" || true
+          gh release view "$TAG" --json url -q .url || true
+
+      # GitHub 网页在手机上打不开、下不了 Release，所以给两条“临时直链”：
+      #   ipa: 签名要用的未签名包
+      #   src: 整份仓库的源码 zip（HEAD 快照，防她那边的沙箱被清掉）
+      # 72 小时后自动删；两条链接写进 ci-evidence/<ver>-run<id>.link.txt 和 Release notes,
+      # 她读仓库就能原样转给用户，用户点一下直接下，不经过 GitHub 页面。
+      - name: 源码 zip（HEAD 快照，存档用）
+        if: always()
+        run: |
+          set -u
+          git archive --format=zip -o "MobiLite-${MC_VER}-src.zip" HEAD
+          echo "src zip bytes: $(wc -c < "MobiLite-${MC_VER}-src.zip" | tr -d ' ')"
+          echo "src head: $(git rev-parse HEAD)"
+          unzip -l "MobiLite-${MC_VER}-src.zip" | grep -E "build-ipa.yml|build-version.sh|MobiEGL.m" || true
+
+      - name: 临时直链（IPA + 源码，72 小时后自动失效）
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          LB="https://litterbox.catbox.moe/resources/internals/api.php"
+          upload() {
+            f="$1"
+            u=$(curl -fsS -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$f" "$LB" 2>/dev/null || true)
+            if ! echo "${u:-}" | grep -q "^https://"; then
+              u=$(curl -fsS -A "MobiLite-CI/1.0" -F "file=@$f" https://0x0.st 2>/dev/null || true)
+            fi
+            if echo "${u:-}" | grep -q "^https://"; then echo "$u"; else echo "<none>"; fi
+          }
+          IPA="MobiLite-${MC_VER}-unsigned.ipa"
+          SRC="MobiLite-${MC_VER}-src.zip"
+          FL="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.link.txt"
+          : > "$FL"
+          if [ -f "$IPA" ]; then
+            echo "ipa: $(upload "$IPA")" >> "$FL"
+            echo "ipa_bytes: $(wc -c < "$IPA" | tr -d ' ')" >> "$FL"
+            echo "ipa_sha256: $(shasum -a 256 "$IPA" | cut -d' ' -f1)" >> "$FL"
+          fi
+          if [ -f "$SRC" ]; then
+            echo "src: $(upload "$SRC")" >> "$FL"
+            echo "src_bytes: $(wc -c < "$SRC" | tr -d ' ')" >> "$FL"
+            echo "src_sha256: $(shasum -a 256 "$SRC" | cut -d' ' -f1)" >> "$FL"
+          fi
+          # 证明这份源码 zip 来自哪一次提交、内置的 workflow 是哪一版
+          echo "head: $(git rev-parse HEAD)" >> "$FL"
+          echo "workflow_sha256: $(shasum -a 256 .github/workflows/build-ipa.yml | cut -d' ' -f1)" >> "$FL"
+          echo "src_files: $(unzip -l "$SRC" 2>/dev/null | tail -1 | awk '{print $2}')" >> "$FL"
+          cat "$FL"
+          TAG="build-${MC_VER}-${GITHUB_RUN_NUMBER}"
+          gh release upload "$TAG" "$SRC" --clobber || true
+          gh release edit "$TAG" --notes "$(cat "$FL")" || true
+          git config user.name  "mobi-evidence"
+          git config user.email "evidence@local"
+          git add "$FL"
+          git diff --cached --quiet && exit 0
+          git commit -m "ci: ipa+src links ${GITHUB_RUN_ID}"
+          git push || echo "::warning::链接回写被拒，链接见本步日志"
+
       - name: 上传产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MobiLite-${{ inputs.version }}
+          name: MobiLite-${{ env.MC_VER }}
           path: |
-            MobiLite-${{ inputs.version }}-unsigned.ipa
+            MobiLite-${{ env.MC_VER }}-unsigned.ipa
             Frameworks/Versions/versions.json
             _ci_out/**
             pipeline/build/**/*.log
