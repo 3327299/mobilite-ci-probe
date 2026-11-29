@@ -94,7 +94,7 @@ stage "==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的�
 if [ "${AOT_STUBS:-1}" = "1" ]; then
   stage "==== 2b/5 生成编译期桩 jar ===="
   set +e
-  "$ROOT/pipeline/scripts/make-stub-jar.sh" "$WORK/mc-downgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/stubs.log"
+  "$ROOT/pipeline/scripts/make-stub-jar.sh" "$WORK/mc-dowgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/stubs.log"
   STUB_RC=${PIPESTATUS[0]}
   set -e
   log "stubs 退出码 = ${STUB_RC}（非 0 不影响后面，日志里能看到缺什么）"
@@ -143,12 +143,30 @@ fi
 log "用任务：$PICK"
 
 GRADLE_LOG="$WORK/gradle-aot.log"
+# robovm-gradle-plugin 3.0.1 的类里有 class 53（Java 9+），用 Java 8 跑会抛
+#   org/robovm/compiler/log/Logger has been compiled by a more recent version ...
+# 所以这里显式把 JAVA_HOME 钉到 JDK21，并用官方支持的 org.gradle.java.home 双保险。
+if [ -n "${JDK21_HOME:-}" ] && [ -x "$JDK21_HOME/bin/java" ]; then
+  export JAVA_HOME="$JDK21_HOME"
+  export PATH="$JDK21_HOME/bin:$PATH"
+  log "gradle JVM 钉到 JDK21：$JAVA_HOME"
+else
+  log "WARN: 没有 JDK21_HOME，沿用当前 JAVA_HOME=${JAVA_HOME:-<unset>}"
+fi
+stage "gradle java -version: $("${JAVA_HOME:-/usr/bin}/bin/java" -version 2>&1 | head -1)"
 set +e
 ( cd "$VB" && "$GRADLE" -p "$VB" "$PICK" --no-daemon --stacktrace \
     -PversionID="$ID" -PaotInput="$AOT_INPUT_DIR" -PoutDir="$OUT_DIR" -ProbovmConfig="$CONFIG" \
-    -ProbovmVersion="${ROBOVM_VERSION:-3.0.1}" -Dorg.gradle.jvmargs="${GRADLE_JVMARGS:--Xmx4g -XX:MaxMetaspaceSize=1g}" ) 2>&1 | tee "$GRADLE_LOG"
+    -ProbovmVersion="${ROBOVM_VERSION:-3.0.1}" -Dorg.gradle.java.home="${JAVA_HOME:-}" ) 2>&1 | tee "$GRADLE_LOG"
 GRADLE_RC=${PIPESTATUS[0]}
 set -e
+if [ "$GRADLE_RC" != 0 ]; then
+  # 只留根因：完整堆栈有几百行，tail 取不到 "What went wrong" 那一段
+  echo "[build-version] gradle 失败 rc=$GRADLE_RC，根因摘要："
+  sed -n '/What went wrong/,+14p' "$GRADLE_LOG" 2>/dev/null | head -24 || true
+  grep -m2 -E "has been compiled by a more recent version|Unsupported class file|error: |Exception in thread" \
+       "$GRADLE_LOG" 2>/dev/null | head -8 || true
+fi
 log "gradle 退出码 = ${GRADLE_RC}（install 的后处理失败也会非 0，继续往下自查产物）"
 
 # ---------- 4/5 校验 + 必要时补全或重建 ----------
