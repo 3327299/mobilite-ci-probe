@@ -223,6 +223,9 @@ jobs:
 
       # 金丝雀：先用 narrow 口径跑一遍 AOT（只 link 自己的包，分钟级）。
       # full 一次要 1~2 小时 macOS 计时（计费 ×10），金丝雀红的时候跑 full 是纯烧额度。
+      # 金丝雀只图证明工具链通（自己的包 + 桥接层），不图覆盖 MC：
+      # MC 侧的类格式错误在 robovmInstall 读取阶段就死，实测 32 秒，
+      # 扩到 MC 入口反而可能因为传递闭包把金丝雀拖成半小时，得不偿失。
       # 金丝雀必须用独立版本 id（<ver>-canary），否则它会和 full 共用
       # Frameworks/Versions/<ver> 与 pipeline/build/<ver>，full 的自愈逻辑（3b 复用 gradle 裸二进制）
       # 会直接把窄口径产物当成 full 的结果 —— run 24 就是这样出来的：58MB 二进制里
@@ -239,7 +242,7 @@ jobs:
           CANARY="${MC_VER}-canary"
           ./pipeline/scripts/build-version.sh "$CANARY" "/tmp/mc$MC_VER/client.jar" \
             "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" || \
-            echo "::warning::narrow 金丝雀失败，看 pipeline/build/$CANARY/gradle-aot.log"
+            echo "::warning::canary 金丝雀失败，看 pipeline/build/$CANARY/gradle-aot.log"
           find "Frameworks/Versions/$CANARY" -name 'GameRuntime*' 2>/dev/null | head -3 || true
           tail -25 "pipeline/build/$CANARY/gradle-aot.log" 2>/dev/null || echo "<no gradle-aot.log>"
 
@@ -266,7 +269,25 @@ jobs:
           AOT_SCOPE: ${{ env.SCOPE }}
           ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json"
+          set -u
+          set -o pipefail
+          mkdir -p ci-evidence
+          OUT="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.aot.txt"
+          # 上一轮 s19 失败但 gradle-aot.log / strip-debug.log 一个都没落盘，等于没有证据。
+          # 这里把 build-version.sh 的完整 stdout 兜住，退出码 + 末 400 行全部进仓库证据。
+          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" 2>&1 | tee /tmp/aot-full.log
+          RC=${PIPESTATUS[0]}
+          {
+            echo "exit=${RC}"
+            echo
+            echo "## stage.log"
+            cat "pipeline/build/${MC_VER}/stage.log" 2>/dev/null || echo "<no stage.log>"
+            echo
+            echo "## stdout 末 400 行"
+            tail -400 /tmp/aot-full.log
+          } > "$OUT"
+          echo "aot stdout captured: $OUT ($(wc -l < "$OUT" | tr -d ' ') lines)"
+          exit "$RC"
 
       # 门禁 1：AOT 没产出运行时就不许打包。
       # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
@@ -391,6 +412,10 @@ jobs:
             echo
             echo "## 4. gradle-aot.log 末 60 行"
             tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
+            echo
+            echo "## 4a. full AOT stdout（stage.log + 末 400 行）"
+            AOTF="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.aot.txt"
+            if [ -f "$AOTF" ]; then head -60 "$AOTF"; else echo "<no aot stdout captured>"; fi
             echo
             echo "## 4c. strip-debug.log 末 15 行"
             tail -15 "pipeline/build/${MC_VER}/strip-debug.log" 2>/dev/null || echo "<no log>"
@@ -528,6 +553,7 @@ jobs:
         with:
           name: MobiLite-${{ env.MC_VER }}
           path: |
+            ci-evidence/**
             MobiLite-${{ env.MC_VER }}-unsigned.ipa
             Frameworks/Versions/versions.json
             _ci_out/**
