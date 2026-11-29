@@ -112,7 +112,7 @@ if [ -f "$AOT_INPUT_DIR/jdk-stubs.jar" ] && [ -f "$AOT_INPUT_DIR/aot-input.jar" 
   set -e
   [ "$RL_RC" -eq 0 ] || die "桩重映射失败 rc=${RL_RC}（不修就会退回 jdk.jfr.Event 冲突），详见 $WORK/relocate.log" 6
 else
-  stage "==== 2d/5 跳过（缺 jdk-stubs.jar 或 aot-input.jar）==="
+  stage "==== 2d/5 跳过（缺 jdk-stubs.jar 或 aot-input.jar）===="
 fi
 
 # ---------- 2c/5 去掉局部变量表 ----------
