@@ -67,6 +67,7 @@ jobs:
             [ "$code" = "200" ] || rc=1
           done
           for f in pipeline/scripts/build-version.sh pipeline/scripts/downgrade-all.sh \
+                   pipeline/scripts/strip-debug.sh pipeline/tools/StripDebug.java \
                    pipeline/scripts/fetch-vanilla.py pipeline/scripts/verify_framework.py \
                    pipeline/verify/verify.sh pipeline/verify/major.py; do
             [ -f "$f" ] || { echo "::error::缺少 $f"; rc=1; }
@@ -172,6 +173,17 @@ jobs:
           mkdir -p "$HOME/.tools"
           curl -fsSL -o "$HOME/.tools/jvmdowngrader-all.jar" \
             https://repo1.maven.org/maven2/xyz/wagyourtail/jvmdowngrader/jvmdowngrader/2.0.1/jvmdowngrader-2.0.1-all.jar
+
+      # 去掉局部变量表要用 ASM；RoboVM 的 Soot 读取器会被降级产物里不一致的
+      # LocalVariableTable 直接中止（run 46160587422 的原文：Found LocalVariables do not refer
+      # to a variable with the same name ... net.minecraft.client.main.Main$2）。
+      - name: 拉 ASM（去掉局部变量表用）
+        run: |
+          mkdir -p "$HOME/.tools"
+          curl -fsSL -o "$HOME/.tools/asm-9.7.jar" \
+            https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7/asm-9.7.jar
+          echo "ASM_JAR=$HOME/.tools/asm-9.7.jar" >> "$GITHUB_ENV"
+          ls -l "$HOME/.tools/asm-9.7.jar"
 
       - name: 拉官方客户端
         id: s13
@@ -379,6 +391,9 @@ jobs:
             echo
             echo "## 4. gradle-aot.log 末 60 行"
             tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
+            echo
+            echo "## 4c. strip-debug.log 末 15 行"
+            tail -15 "pipeline/build/${MC_VER}/strip-debug.log" 2>/dev/null || echo "<no log>"
             echo
             echo "## 5. stubs.log 末 20 行"
             tail -20 "pipeline/build/${MC_VER}/stubs.log" 2>/dev/null || echo "<no log>"
