@@ -94,7 +94,7 @@ stage "==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的�
 if [ "${AOT_STUBS:-1}" = "1" ]; then
   stage "==== 2b/5 生成编译期桩 jar ===="
   set +e
-  "$ROOT/pipeline/scripts/make-stub-jar.sh" "$WORK/mc-dowgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/stubs.log"
+  "$ROOT/pipeline/scripts/make-stub-jar.sh" "$WORK/mc-downgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/stubs.log"
   STUB_RC=${PIPESTATUS[0]}
   set -e
   log "stubs 退出码 = ${STUB_RC}（非 0 不影响后面，日志里能看到缺什么）"
