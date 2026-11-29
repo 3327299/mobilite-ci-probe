@@ -82,7 +82,7 @@ log "gradle = $GRADLE"
 # ---------- 1/5 降级 ----------
 stage "==== 1/5 全量降级（客户端 + 依赖 → ${CLASS_VER}）===="
 "$ROOT/pipeline/scripts/downgrade-all.sh" "$MC_JAR" "$LIBS" "$WORK/dg" "$CLASS_VER"
-cp "$WORK/dg/client-shaded.jar" "$WORK/mc-downgraded.jar"
+cp "$WORK/dg/client-shaded.jar" "$WORK/mc-dowgraded.jar"
 
 # ---------- 2/5 组装 AOT 输入 ----------
 stage "==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）===="
@@ -144,9 +144,9 @@ log "用任务：$PICK"
 
 GRADLE_LOG="$WORK/gradle-aot.log"
 set +e
-( cd "$VB" && "$GRADLE" -p "$VB" "$PICK" --stacktrace \
+( cd "$VB" && "$GRADLE" -p "$VB" "$PICK" --no-daemon --stacktrace \
     -PversionID="$ID" -PaotInput="$AOT_INPUT_DIR" -PoutDir="$OUT_DIR" -ProbovmConfig="$CONFIG" \
-    -ProbovmVersion="${ROBOVM_VERSION:-3.0.1}" ) 2>&1 | tee "$GRADLE_LOG"
+    -ProbovmVersion="${ROBOVM_VERSION:-3.0.1}" -Dorg.gradle.jvmargs="${GRADLE_JVMARGS:--Xmx4g -XX:MaxMetaspaceSize=1g}" ) 2>&1 | tee "$GRADLE_LOG"
 GRADLE_RC=${PIPESTATUS[0]}
 set -e
 log "gradle 退出码 = ${GRADLE_RC}（install 的后处理失败也会非 0，继续往下自查产物）"
