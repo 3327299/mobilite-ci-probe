@@ -94,6 +94,22 @@ if [ "${AOT_STUBS:-1}" = "1" ]; then
   log "stubs 退出码 = ${STUB_RC}（非 0 不影响后面，日志里能看到缺什么）"
 fi
 
+# ---------- 2c/5 去掉局部变量表 ----------
+# RoboVM 的 Soot 读取器遇到 JvmDowngrader 改写后不一致的 LocalVariableTable 会直接中止：
+#   Found LocalVariables do not refer to a variable with the same name
+# 局部变量表只影响调试，去掉后执行不受影响；行号表保留，游戏日志仍能带行号。
+if [ "${STRIP_DEBUG:-1}" = "1" ] && [ -n "${ASM_JAR:-}" ]; then
+  log "==== 2c/5 去掉局部变量表（AOT 输入）===="
+  set +e
+  "$ROOT/pipeline/scripts/strip-debug.sh" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/strip-debug.log"
+  SD_RC=${PIPESTATUS[0]}
+  set -e
+  log "strip-debug 退出码 = ${SD_RC}"
+  [ "$SD_RC" -eq 0 ] || log "  WARN: strip-debug 失败，AOT 可能再次撞 LocalVariableTable"
+else
+  log "==== 2c/5 跳过去掉局部变量表（STRIP_DEBUG=${STRIP_DEBUG:-1} ASM_JAR=${ASM_JAR:-<unset>}）===="
+fi
+
 # ---------- 3/5 AOT ----------
 log "==== 3/5 MobiVM AOT（scope=${AOT_SCOPE}）===="
 CONFIG="$VB/robovm.xml"
@@ -178,8 +194,9 @@ elif [ "$VRC" -ne 0 ]; then
     python3 "$VERIFY" "$OUT_DIR" --verbose || die "自行组包后校验仍不完整" 4
   else
     log "==== 3b/5 没有现成二进制，直接调 AppCompiler.build()（跳过 Xcode 后处理）===="
-    CPJAR=$(find "$HOME/.gradle/caches" "$HOME/.tools" -name 'robovm-gradle-plugin-${ROBOVM_VERSION:-3.0.1}.jar' 2>/dev/null | head -1 || true)
-    [ -z "$CPJAR" ] && die "找不到 robovm-gradle-plugin-${ROBOVM_VERSION:-3.0.1}.jar（gradle 缓存里没有）" 3
+    CPJAR=$(find "$HOME/.gradle" "$HOME/.tools" "$ROOT" -name 'robovm-gradle-plugin*.jar' 2>/dev/null | grep -F "${ROBOVM_VERSION:-3.0.1}" | head -1 || true)
+    [ -z "$CPJAR" ] && CPJAR=$(find "$HOME/.gradle" "$HOME/.tools" -name 'robovm-gradle-plugin*.jar' 2>/dev/null | head -1 || true)
+    [ -z "$CPJAR" ] && die "找不到 robovm-gradle-plugin-*.jar（gradle 缓存与 .tools 都没有）" 3
     log "plugin jar = $CPJAR"
     mkdir -p "$WORK/mf"
     javac -proc:none -cp "$CPJAR" -d "$WORK/mf" "$ROOT/.ci/MakeFramework.java"
