@@ -138,32 +138,11 @@ jobs:
           done
           java -version 2>&1 | head -2
 
-      # runner 上预装的 gradle 与 pipeline/version-build 的 build.gradle 不兼容
-      # （run 46154999887 在 s09 里 30 秒就退出，日志不可读），所以这里固定用 8.8（v24 验证过的版本），
-      # 并把失败行转成 ::error:: —— 匿名也能在 run 页读到，不用登录看日志。
-      - name: Gradle（固定 8.8；失败行转 annotation）
+      - name: Gradle（version-build 没有 wrapper，CI 里现生成）
         id: s09
         run: |
-          set -u
-          G="/tmp/gradle-8.8/bin/gradle"
-          if [ ! -x "$G" ]; then
-            curl -fsSL -o /tmp/gradle-8.8-bin.zip https://services.gradle.org/distributions/gradle-8.8-bin.zip
-            unzip -q /tmp/gradle-8.8-bin.zip -d /tmp
-          fi
-          echo "/tmp/gradle-8.8/bin" >> "$GITHUB_PATH"
-          "$G" --version | head -6
-          cd pipeline/version-build
-          set +e
-          "$G" wrapper --gradle-version 8.8 > /tmp/gradle-wrapper.log 2>&1
-          RC=$?
-          set -e
-          if [ "$RC" -ne 0 ]; then
-            echo "::error::gradle wrapper 失败 rc=$RC"
-            tail -20 /tmp/gradle-wrapper.log | while IFS= read -r l; do echo "::error::$l"; done
-            exit "$RC"
-          fi
-          tail -5 /tmp/gradle-wrapper.log
-          cd ..
+          command -v gradle >/dev/null || brew install gradle
+          cd pipeline/version-build && gradle wrapper --gradle-version 8.8 && cd ..
 
       - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
         id: s10
@@ -232,6 +211,10 @@ jobs:
 
       # 金丝雀：先用 narrow 口径跑一遍 AOT（只 link 自己的包，分钟级）。
       # full 一次要 1~2 小时 macOS 计时（计费 ×10），金丝雀红的时候跑 full 是纯烧额度。
+      # 金丝雀必须用独立版本 id（<ver>-canary），否则它会和 full 共用
+      # Frameworks/Versions/<ver> 与 pipeline/build/<ver>，full 的自愈逻辑（3b 复用 gradle 裸二进制）
+      # 会直接把窄口径产物当成 full 的结果 —— run 24 就是这样出来的：58MB 二进制里
+      # 只有桥接层、没有 net/minecraft 任何类。
       - name: AOT 金丝雀（narrow，分钟级）
         id: aot_canary
         if: env.AOT_ON == '1'
@@ -241,11 +224,12 @@ jobs:
           ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
           set -u
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" \
+          CANARY="${MC_VER}-canary"
+          ./pipeline/scripts/build-version.sh "$CANARY" "/tmp/mc$MC_VER/client.jar" \
             "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" || \
-            echo "::warning::narrow 金丝雀失败，看 pipeline/build/$MC_VER/gradle-aot.log"
-          find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' 2>/dev/null | head -3 || true
-          tail -25 "pipeline/build/$MC_VER/gradle-aot.log" 2>/dev/null || echo "<no gradle-aot.log>"
+            echo "::warning::narrow 金丝雀失败，看 pipeline/build/$CANARY/gradle-aot.log"
+          find "Frameworks/Versions/$CANARY" -name 'GameRuntime*' 2>/dev/null | head -3 || true
+          tail -25 "pipeline/build/$CANARY/gradle-aot.log" 2>/dev/null || echo "<no gradle-aot.log>"
 
       # 金丝雀产物必须清掉，否则 full 失败时它会冒充最终运行时骗过门禁。
       - name: 清掉金丝雀产物
@@ -253,14 +237,14 @@ jobs:
         if: env.AOT_ON == '1'
         run: |
           set -u
-          mkdir -p "pipeline/build/$MC_VER"
-          cp "pipeline/build/$MC_VER/gradle-aot.log" "pipeline/build/$MC_VER/gradle-canary.log" 2>/dev/null || true
+          rm -rf "Frameworks/Versions/${MC_VER}-canary" "pipeline/build/${MC_VER}-canary"
           find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' -prune -exec rm -rf {} + 2>/dev/null || true
-          # 金丝雀的 gradle 输出必须一起清。run 46157642908 就是反例：
-          # 只清 Frameworks 不清 build，full 直接 up-to-date 复用 narrow 的编译产物，
-          # s19 43 秒就 BUILD FAILED，包里装的其实是 narrow 的二进制。
-          rm -rf "pipeline/version-build/build" "pipeline/build/$MC_VER/aot-input" 2>/dev/null || true
-          ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
+          # 关键：gradle 的链接产物落在共享的 pipeline/version-build/build（不受 versionID 影响）。
+          # 金丝雀那份窄口径二进制就躺在这里的 robovm.tmp 里，full 一旦自己失败，
+          # build-version.sh 的 3b 分支会把它当"gradle 留下的裸二进制"直接组包 —— run 24 就是这么来的。
+          rm -rf pipeline/version-build/build
+          echo "after canary cleanup:"; ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
+          echo "version-build/build removed: $( [ -d pipeline/version-build/build ] && echo NO || echo YES )"
 
       - name: MobiVM AOT（真编版本二进制）
         id: s19
@@ -270,10 +254,7 @@ jobs:
           AOT_SCOPE: ${{ env.SCOPE }}
           ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
-          set -u
-          mkdir -p "pipeline/build/$MC_VER"
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" 2>&1 | tee "pipeline/build/$MC_VER/full-aot-stdout.log"
-          echo "full AOT stdout rc=${PIPESTATUS[0]}"
+          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json"
 
       # 门禁 1：AOT 没产出运行时就不许打包。
       # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
@@ -299,6 +280,29 @@ jobs:
             exit 1
           fi
           cat "Frameworks/Versions/versions.json" 2>/dev/null || true
+
+      # 门禁 1b：二进制里必须真的有 MC 类。run 24 的 58MB 产物只含桥接层，
+      # 因为门禁只查"有个 arm64 Mach-O"，窄口径照样过。这条不补上，后面每轮都可能白发布。
+      - name: 门禁 · 运行时里必须有 MC 主类
+        id: gate_mc
+        if: env.AOT_ON == '1'
+        run: |
+          set -u
+          D="Frameworks/Versions/$MC_VER"
+          BIN=$(find "$D" -type f -name GameRuntime 2>/dev/null | head -1 || true)
+          if [ -z "${BIN:-}" ]; then
+            echo "::error::没有 GameRuntime，无法检查 MC 主类"
+            exit 1
+          fi
+          SLASH=$(strings -a "$BIN" | grep -c "net/minecraft/client/main/Main" || true)
+          DOT=$(strings -a "$BIN" | grep -c "net.minecraft.client.main.Main" || true)
+          TOTAL=$(strings -a "$BIN" | grep -c "net/minecraft/" || true)
+          echo "markers: slash=$SLASH dot=$DOT net_minecraft_total=$TOTAL"
+          if [ "$SLASH" -eq 0 ] && [ "$DOT" -eq 0 ] && [ "$TOTAL" -lt 100 ]; then
+            echo "::error::运行时里没有 MC 类（只有桥接层）。这说明这次是窄口径产物冒充 full，不是可交付包。"
+            exit 1
+          fi
+          echo "MC classes present: $TOTAL marker(s)"
 
       - name: XcodeGen + 出未签名 IPA
         id: s20
@@ -349,6 +353,16 @@ jobs:
             echo "path: ${BIN:-<none>}"
             if [ -n "${BIN:-}" ]; then du -h "$BIN"; file "$BIN"; fi
             echo
+            echo "## 1b. MC 类标记"
+            B2=$(find "Frameworks/Versions/${MC_VER}" -type f -name GameRuntime 2>/dev/null | head -1 || true)
+            if [ -n "${B2:-}" ]; then
+              echo "net_minecraft_total: $(strings -a "$B2" | grep -c 'net/minecraft/' || true)"
+              echo "main_class_marker: $(strings -a "$B2" | grep -c 'net.minecraft.client.main.Main\|net/minecraft/client/main/Main' || true)"
+              echo "org_lwjgl_total: $(strings -a "$B2" | grep -c 'org/lwjgl/' || true)"
+            else
+              echo "<no binary>"
+            fi
+            echo
             echo "## 2. verify_framework"
             RC=0
             python3 pipeline/scripts/verify_framework.py "Frameworks/Versions/${MC_VER}" 2>&1 | tail -10 || RC=$?
@@ -362,12 +376,6 @@ jobs:
             else
               echo "<none>"
             fi
-            echo
-            echo "## 4a. full AOT 结论（stdout 末 25 行，含 gradle 退出码与 4b/5 证物）"
-            tail -25 "pipeline/build/${MC_VER}/full-aot-stdout.log" 2>/dev/null || echo "<no full-aot-stdout.log>"
-            echo
-            echo "## 4b. gradle 失败段（若有）"
-            grep -A20 -E "What went wrong" "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null | head -25 || echo "<no error block>"
             echo
             echo "## 4. gradle-aot.log 末 60 行"
             tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
@@ -396,7 +404,7 @@ jobs:
       # 只有运行时验过的包才发布；空壳/半成品绝不进 Release，避免"看起来成功了"。
       - name: 发布 IPA 到 Release
         id: s22
-        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success'
+        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -427,7 +435,7 @@ jobs:
 
       - name: 临时直链（IPA + 源码，72 小时后自动失效）
         id: s24
-        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success'
+        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -483,7 +491,7 @@ jobs:
           mkdir -p _ci_out/ipa
           IPA="MobiLite-${MC_VER}-unsigned.ipa"
           SRC="MobiLite-${MC_VER}-src.zip"
-          VERIFIED="${{ env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_size.outcome == 'success' }}"
+          VERIFIED="${{ env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success' }}"
           if [ -f "$IPA" ] && [ "$VERIFIED" = "true" ]; then
             split -b 700000 "$IPA" _ci_out/ipa/part-
             shasum -a 256 "$IPA" | cut -d' ' -f1 > _ci_out/ipa/SHA256
@@ -545,6 +553,7 @@ jobs:
             echo "| s18 | 清掉金丝雀产物 | ${{ steps.s18.outcome }} |"
             echo "| s19 | MobiVM AOT（真编版本二进制） | ${{ steps.s19.outcome }} |"
             echo "| gate_runtime | 门禁 · 必须有内置运行时 | ${{ steps.gate_runtime.outcome }} |"
+            echo "| gate_mc | 门禁 · 运行时里必须有 MC 主类 | ${{ steps.gate_mc.outcome }} |"
             echo "| s20 | XcodeGen + 出未签名 IPA | ${{ steps.s20.outcome }} |"
             echo "| gate_size | 门禁 · IPA 体积 | ${{ steps.gate_size.outcome }} |"
             echo "| s21 | 证据回写仓库 | ${{ steps.s21.outcome }} |"
