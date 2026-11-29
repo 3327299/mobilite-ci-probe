@@ -54,6 +54,8 @@ jobs:
         run: |
           echo "MC_VER=$MC_VER AOT_ON=$AOT_ON SCOPE=$SCOPE ROBOVM=$ROBOVM"
           echo "event=${{ github.event_name }} ref=${{ github.ref_name }}"
+          # MCP/contents API 写入的 .sh 会丢执行位（git mode 100644），直接 ./xxx.sh 会 Permission denied(126)
+          chmod +x pipeline/scripts/*.sh pipeline/verify/*.sh 2>/dev/null || true
 
       # 前置自检：只花几十秒，能把"拉不到 robovm 工件 / 脚本没执行位"这类必死项在烧钱之前挡住。
       - name: 前置自检（廉价，先判必死项）
