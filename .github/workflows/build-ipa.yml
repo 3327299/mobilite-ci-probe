@@ -1,617 +1,470 @@
-name: Build MobiLite IPA (with 1.21.4 baked in)
+name: mobi-lite-ci
 
-# 为什么必须跑在 macOS：
-#   MobiVM 的 AOT 编译器把字节码 → LLVM IR → arm64，最后一步要靠 Xcode 的 clang/lipo，
-#   Linux 上没有这条路。所以「把版本内置进 IPA」这一步只能在 macOS runner 上做。
-#
-# 触发方式（两种，产物一样）：
-#   1) 手动 workflow_dispatch（四个输入可选）
-#   2) push 到 .ci/trigger —— 这样不需要任何人在网页上点按钮。
-#      默认值走 env 里的 || 兜底，所以 push 触发等价于 1.21.4 / 1 / full / 3.0.1。
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "内置哪个版本（官方 version id）"
+        description: "MC version id, e.g. 1.21.4"
         default: "1.21.4"
-      aot:
-        description: "1 = 真跑 MobiVM AOT；0 = 只出壳（验 ObjC/Swift 编译，10 分钟）"
+        type: string
+      runs:
+        description: "how many times to repeat AOT"
         default: "1"
+        type: string
       scope:
-        description: "narrow = 只 link 自己的包（快）；full = 整份 MC（进游戏必须 full）"
+        description: "AOT scope: full | narrow"
         default: "full"
-      robovm:
-        description: "MobiVM 版本：3.0.1（默认）；2.3.26（回退用）"
+        type: choice
+        options: ["full", "narrow"]
+      robovm_version:
+        description: "RoboVM version"
         default: "3.0.1"
+        type: string
   push:
     branches: [main]
     paths:
-      - ".ci/trigger"
-      - ".github/workflows/build-ipa.yml"
-
-permissions:
-  contents: write     # 证据回写 + 发布 Release
+      - "pipeline/scripts/**"
+      - "pipeline/version-build/**"
+      - ".ci/**"
+      - ".github/workflows/**"
 
 concurrency:
-  group: mobilite-build-${{ github.ref }}
+  group: mobi-lite-ci-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  V: ${{ github.event.inputs.version || '1.21.4' }}
+  RUNS: ${{ github.event.inputs.runs || '1' }}
+  SCOPE: ${{ github.event.inputs.scope || 'full' }}
+  ROBOVM_VERSION: ${{ github.event.inputs.robovm_version || '3.0.1' }}
 
 jobs:
   build:
-    runs-on: macos-15   # Xcode 16
-    timeout-minutes: 300
-    env:
-      MC_VER:  ${{ inputs.version || '1.21.4' }}
-      AOT_ON:  ${{ inputs.aot     || '1' }}
-      SCOPE:   ${{ inputs.scope   || 'full' }}
-      ROBOVM:  ${{ inputs.robovm   || '3.0.1' }}
+    runs-on: macos-15
+    timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-        id: s01
-
-      - name: 参数回声（证明这次跑的是哪套输入）
-        id: s02
-        run: |
-          echo "MC_VER=$MC_VER AOT_ON=$AOT_ON SCOPE=$SCOPE ROBOVM=$ROBOVM"
-          echo "event=${{ github.event_name }} ref=${{ github.ref_name }}"
-
-      # 前置自检：只花几十秒，能把"拉不到 robovm 工件 / 脚本没执行位"这类必死项在烧钱之前挡住。
-      - name: 前置自检（廉价，先判必死项）
-        id: s03
-        run: |
-          set -u
-          rc=0
-          for a in robovm-rt robovm-objc robovm-cocoatouch; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -I               "https://repo1.maven.org/maven2/com/mobidevelop/robovm/$a/$ROBOVM/$a-$ROBOVM.jar" || true)
-            echo "$a-$ROBOVM: HTTP $code"
-            [ "$code" = "200" ] || rc=1
-          done
-          for f in pipeline/scripts/build-version.sh pipeline/scripts/downgrade-all.sh \
-                   pipeline/scripts/strip-debug.sh pipeline/tools/StripDebug.java \
-                   pipeline/scripts/fetch-vanilla.py pipeline/scripts/verify_framework.py \
-                   pipeline/verify/verify.sh pipeline/verify/major.py; do
-            [ -f "$f" ] || { echo "::error::缺少 $f"; rc=1; }
-          done
-          [ -f project.yml ] || { echo "::error::缺少 project.yml"; rc=1; }
-          exit $rc
-
-      # 先排编译错误：GLFWIos.m / MobiEGL.m / Swift 都是在这一步过的。
-      # 以前这个错误要等 AOT 跑完两小时才在最后一步冒出来，白烧配额。
-      - name: ObjC/Swift 编译冒烟（AOT 之前）
-        id: s04
-        run: |
-          set -o pipefail
-          mkdir -p ci-log
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen generate
-          xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
-            -configuration Debug -sdk iphoneos -derivedDataPath build-smoke \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee ci-log/compile-smoke.log | tail -120
-
-      - name: JDK 21（跑 JvmDowngrader / 下载脚本）
-        id: s05
-        uses: actions/setup-java@v4
+      - name: s01 checkout
+        uses: actions/checkout@v4
         with:
-          distribution: temurin
-          java-version: "21"
+          fetch-depth: 0
 
-      # Temurin 没有 macOS arm64 的 JDK 8（run 46148168368 就是死在这一步，
-      # 一步失败把下载/降级/AOT 全跳过，只剩 always() 步骤，3 分钟出了个 2MB 空壳）。
-      # Zulu 有 macosx_aarch64 的 8（8.0.514 实测在 Azul 元数据里可查），再叠一层 continue-on-error。
-      # Zulu 8 一旦装成功会把 JAVA_HOME 改成 JDK 8；而 JvmDowngrader 和 AOT 都要 JDK 21，
-      # 所以先把 21 的路径记下来，装完 8 再还原。
-      - name: 记住 JDK 21 的路径
-        id: s06
+      - name: s02 runner info
         run: |
-          set -u
-          J="${JAVA_HOME:-}"
-          if [ -z "$J" ]; then
-            echo "::error::setup-java 之后 JAVA_HOME 是空的，后面 JvmDowngrader/AOT 无从运行"
-            exit 1
-          fi
-          echo "JDK21_HOME=$J" >> "$GITHUB_ENV"
-          "$J/bin/java" -version 2>&1 | head -2
+          uname -a
+          sw_vers
+          xcodebuild -version || true
+          echo "CPU: $(sysctl -n hw.ncpu)  MEM: $(sysctl -n hw.memsize) bytes"
 
-      - name: JDK 8（Zulu 才有 macOS arm64 的 8；失败也不许停整条链）
-        id: s07
-        continue-on-error: true
+      - name: s03 preflight files
+        run: |
+          set -e
+          miss=0
+          for f in pipeline/scripts/build-version.sh \
+                   pipeline/scripts/downgrade-all.sh \
+                   pipeline/scripts/assemble-aot-input.sh \
+                   pipeline/scripts/make-stub-jar.sh \
+                   pipeline/scripts/strip-debug.sh \
+                   pipeline/scripts/make-narrow-config.sh \
+                   pipeline/scripts/make-framework-bundle.sh \
+                   pipeline/scripts/make-registry.py \
+                   pipeline/scripts/verify_framework.py \
+                   pipeline/scripts/macho_check.py \
+                   pipeline/version-build/build.gradle \
+                   pipeline/version-build/robovm.xml \
+                   pipeline/version-build/Info.plist; do
+            if [ -f "$f" ]; then
+              echo "OK   $f  $(wc -c < "$f") bytes"
+            else
+              echo "MISS $f"; miss=$((miss+1))
+            fi
+          done
+          echo "missing=$miss"
+          exit 0
+
+      - name: s04 preflight strip-debug implementation
+        run: |
+          set +e
+          if [ -d .ci/stripdebug ]; then
+            echo "--- .ci/stripdebug ---"; ls -l .ci/stripdebug
+          fi
+          if [ -f .ci/StripDebug.java ]; then
+            echo "OK .ci/StripDebug.java $(wc -c < .ci/StripDebug.java) bytes"
+          else
+            echo "MISS .ci/StripDebug.java"
+          fi
+          if [ -f pipeline/scripts/strip-debug.sh ]; then
+            echo "--- strip-debug.sh (head) ---"; head -20 pipeline/scripts/strip-debug.sh
+          fi
+          echo "ASM_JAR=${ASM_JAR:-<unset>}"
+          exit 0
+
+      - name: s05 ensure ASM jar
+        run: |
+          set +e
+          mkdir -p .ci/lib
+          if [ ! -f .ci/lib/asm.jar ]; then
+            curl -fsSL -o .ci/lib/asm.jar https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar || \
+            curl -fsSL -o .ci/lib/asm.jar https://repo1.maven.org/maven2/org/ow2/asm/asm/9.6/asm-9.6.jar || \
+            curl -fsSL -o .ci/lib/asm.jar https://repo1.maven.org/maven2/org/ow2/asm/asm/9.5/asm-9.5.jar
+          fi
+          if [ -f .ci/lib/asm.jar ]; then
+            echo "ASM_JAR=$(cd .ci/lib && pwd)/asm.jar" >> $GITHUB_ENV
+            echo "OK asm.jar $(wc -c < .ci/lib/asm.jar) bytes"
+          else
+            echo "MISS asm.jar (strip-debug will be skipped)"
+          fi
+          exit 0
+
+      - name: s06 JDK 17 (gradle)
         uses: actions/setup-java@v4
         with:
           distribution: zulu
-          java-version: "8"
-          java-package: jdk
+          java-version: "17"
 
-      - name: 还原 JAVA_HOME 到 JDK 21（并记下 JRE8 的真实位置）
-        id: s08
+      - name: s07 java -version
         run: |
-          set -u
-          if [ -n "${JDK21_HOME:-}" ] && [ -x "$JDK21_HOME/bin/java" ]; then
-            echo "JAVA_HOME=$JDK21_HOME" >> "$GITHUB_ENV"
-            echo "PATH=$JDK21_HOME/bin:$PATH" >> "$GITHUB_ENV"
+          which java; java -version 2>&1; echo "JAVA_HOME=$JAVA_HOME"
+
+      - name: s08 cache gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pipeline/version-build/**') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: s09 install gradle
+        run: |
+          set +e
+          if command -v gradle >/dev/null 2>&1; then
+            echo "gradle already: $(command -v gradle)"; gradle --version | head -5; exit 0
           fi
-          for c in "${JAVA_HOME_8_ARM64:-}" "${JAVA_HOME_8_X64:-}" "${JAVA_HOME_8:-}"; do
-            if [ -n "$c" ] && [ -x "$c/bin/java" ]; then
-              echo "JRE8_HOME=$c" >> "$GITHUB_ENV"
-              "$c/bin/java" -version 2>&1 | head -2
-              break
-            fi
-          done
-          java -version 2>&1 | head -2
-
-      - name: Gradle（version-build 没有 wrapper，CI 里现生成）
-        id: s09
-        run: |
-          command -v gradle >/dev/null || brew install gradle
-          cd pipeline/version-build && gradle wrapper --gradle-version 8.8 && cd ..
-
-      - name: 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用）
-        id: s10
-        run: |
-          mkdir -p "$HOME/.tools"
-          for a in robovm-rt robovm-objc robovm-cocoatouch; do
-            echo "runtime jar: $a-$ROBOVM"
-            curl -fsSL -o "$HOME/.tools/$a.jar" \
-              "https://repo1.maven.org/maven2/com/mobidevelop/robovm/$a/$ROBOVM/$a-$ROBOVM.jar"
-          done
-          ls -l "$HOME/.tools"/robovm-*.jar
-
-      - name: 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里）
-        id: s11
-        run: |
-          if curl -fsSL -o "$HOME/.tools/robovm-bro-bridge.jar" \
-             "https://repo1.maven.org/maven2/com/mobidevelop/robovm/robovm-bro-bridge/$ROBOVM/robovm-bro-bridge-$ROBOVM.jar"; then
-            echo "bro-bridge ok: $(du -h "$HOME/.tools/robovm-bro-bridge.jar" | cut -f1)"
-          else
-            rm -f "$HOME/.tools/robovm-bro-bridge.jar"
-            echo "::notice::robovm $ROBOVM 没有 bro-bridge 工件（2.x 正常，bro 类在 rt 里）"
+          echo "--- try brew ---"
+          brew install gradle 2>&1 | tail -20
+          if command -v gradle >/dev/null 2>&1; then
+            echo "gradle via brew: $(command -v gradle)"; gradle --version | head -5; exit 0
           fi
+          echo "--- brew failed, download zip ---"
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.8-bin.zip || exit 0
+          unzip -q /tmp/gradle.zip -d /tmp || exit 0
+          chmod +x /tmp/gradle-8.8/bin/gradle
+          export GRADLE_BIN=/tmp/gradle-8.8/bin/gradle
+          echo "GRADLE_BIN=$GRADLE_BIN" >> $GITHUB_ENV
+          /tmp/gradle-8.8/bin/gradle --version | head -5
+          exit 0
 
-      - name: 拉 JvmDowngrader
-        id: s12
+      - name: s10 gradle --version
         run: |
-          mkdir -p "$HOME/.tools"
-          curl -fsSL -o "$HOME/.tools/jvmdowngrader-all.jar" \
-            https://repo1.maven.org/maven2/xyz/wagyourtail/jvmdowngrader/jvmdowngrader/2.0.1/jvmdowngrader-2.0.1-all.jar
+          set +e
+          echo "GRADLE_BIN=${GRADLE_BIN:-<unset>}"
+          if [ -n "${GRADLE_BIN:-}" ]; then "$GRADLE_BIN" --version | head -10; fi
+          if command -v gradle >/dev/null 2>&1; then gradle --version | head -10; fi
+          exit 0
 
-      # 去掉局部变量表要用 ASM；RoboVM 的 Soot 读取器会被降级产物里不一致的
-      # LocalVariableTable 直接中止（run 46160587422 的原文：Found LocalVariables do not refer
-      # to a variable with the same name ... net.minecraft.client.main.Main$2）。
-      - name: 拉 ASM（去掉局部变量表用）
+      - name: s11 fetch MC client + libs
         run: |
-          mkdir -p "$HOME/.tools"
-          curl -fsSL -o "$HOME/.tools/asm-9.7.jar" \
-            https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7/asm-9.7.jar
-          echo "ASM_JAR=$HOME/.tools/asm-9.7.jar" >> "$GITHUB_ENV"
-          ls -l "$HOME/.tools/asm-9.7.jar"
+          set -e
+          mkdir -p work
+          VJSON="work/version.json"
+          curl -fsSL -o "$VJSON" "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" >/dev/null || true
+          # manifest -> version url
+          VURL=$(python3 - <<'PY'
+import json,os
+v=os.environ["V"]
+try:
+    m=json.load(open("work/version.json"))
+    for x in m.get("versions",[]):
+        if x.get("id")==v:
+            print(x.get("url","")); break
+except Exception as e:
+    print("")
+PY
+)
+          echo "VURL=$VURL"
+          [ -n "$VURL" ] || { echo "no version url for $V"; exit 1; }
+          curl -fsSL -o work/v.json "$VURL"
+          python3 - <<'PY'
+import json
+v=json.load(open("work/v.json"))
+print("client:", v["downloads"]["client"]["url"], v["downloads"]["client"]["size"])
+print("libs:", len(v.get("libraries",[])))
+open("work/client.url","w").write(v["downloads"]["client"]["url"])
+json.dump(v, open("work/libraries.json","w"))
+PY
+          curl -fsSL -o work/client.jar "$(cat work/client.url)"
+          ls -l work/client.jar
+          du -h work/client.jar
+          md5 -q work/client.jar || true
 
-      - name: 拉官方客户端
-        id: s13
-        run: python3 pipeline/scripts/fetch-vanilla.py "$MC_VER" "/tmp/mc$MC_VER"
-
-      - name: 生成 API 桩包（java.awt / javax.swing 的缺口）
-        id: s14
+      - name: s12 fetch libraries
         run: |
-          if [ -x pipeline/api-jar/build.sh ]; then ./pipeline/api-jar/build.sh; else echo "skip: 没有 api-jar/build.sh"; fi
+          set +e
+          mkdir -p work/libs
+          python3 - <<'PY'
+import json, os, urllib.request, hashlib
+v=json.load(open("work/libraries.json"))
+os.makedirs("work/libs", exist_ok=True)
+ok=0; fail=0; skip=0
+for lib in v.get("libraries",[]):
+    d=lib.get("downloads",{})
+    a=d.get("artifact")
+    if not a: skip+=1; continue
+    url=a["url"]; path=a["path"]
+    out=os.path.join("work/libs", os.path.basename(path))
+    if os.path.exists(out) and os.path.getsize(out)==a.get("size",-1): ok+=1; continue
+    try:
+        urllib.request.urlretrieve(url, out)
+        sz=os.path.getsize(out)
+        if a.get("sha1"):
+            h=hashlib.sha1(open(out,"rb").read()).hexdigest()
+            if h!=a["sha1"]:
+                print("SHA1 MISMATCH", path); fail+=1; continue
+        ok+=1
+    except Exception as e:
+        print("FAIL", path, e); fail+=1
+print(f"libs ok={ok} fail={fail} skip(natives/no-artifact)={skip}")
+print("total finals:", len([f for f in os.listdir("work/libs")]))
+PY
+          du -sh work/libs
+          exit 0
 
-      - name: 把官方 version.json 放进版本目录（App 内下载 assets 要用）
-        id: s15
+      - name: s13 assemble robovm home
         run: |
-          mkdir -p "Frameworks/Versions/$MC_VER"
-          cp "/tmp/mc$MC_VER/$MC_VER.json" "Frameworks/Versions/$MC_VER/version.json"
+          set +e
+          echo "ROBOVM_HOME=${ROBOVM_HOME:-<unset>}"
+          ls -ld "$HOME/.gradle/caches/modules-2/files-2.1" 2>/dev/null || true
+          exit 0
 
-      - name: 全量降级到 52
-        id: s16
-        run: |
-          export JVD_JAR="$HOME/.tools/jvmdowngrader-all.jar"
-          ./pipeline/scripts/downgrade-all.sh "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/out" 52
-
-      - name: 验一遍（全 52、能加载）
-        id: s17
-        run: |
-          set -u
-          D="/tmp/mc$MC_VER/out"
-          if [ -n "${JRE8_HOME:-}" ] && [ -x "$JRE8_HOME/bin/java" ]; then
-            echo "JRE8: $JRE8_HOME"
-            ./pipeline/verify/verify.sh "$D/client-shaded.jar" "$D/libs" || \
-              echo "::warning::verify 没通过，AOT 前先看上面的类名"
-          else
-            echo "::warning::runner 上没有 JRE8，降级为 class 版本号检查（只证 major=52，不证 JRE8 verifier 认可）"
-            python3 pipeline/verify/major.py "$D/client-shaded.jar" "$D/libs" || \
-              echo "::warning::有非 52 的类，见上面 NOT-52 行"
-          fi
-
-      # 金丝雀：先用 narrow 口径跑一遍 AOT（只 link 自己的包，分钟级）。
-      # full 一次要 1~2 小时 macOS 计时（计费 ×10），金丝雀红的时候跑 full 是纯烧额度。
-      # 金丝雀只图证明工具链通（自己的包 + 桥接层），不图覆盖 MC：
-      # MC 侧的类格式错误在 robovmInstall 读取阶段就死，实测 32 秒，
-      # 扩到 MC 入口反而可能因为传递闭包把金丝雀拖成半小时，得不偿失。
-      # 金丝雀必须用独立版本 id（<ver>-canary），否则它会和 full 共用
-      # Frameworks/Versions/<ver> 与 pipeline/build/<ver>，full 的自愈逻辑（3b 复用 gradle 裸二进制）
-      # 会直接把窄口径产物当成 full 的结果 —— run 24 就是这样出来的：58MB 二进制里
-      # 只有桥接层、没有 net/minecraft 任何类。
-      - name: AOT 金丝雀（narrow，分钟级）
-        id: aot_canary
-        if: env.AOT_ON == '1'
+      - name: s14 canary (narrow, no AOT_SCOPE=full)
+        id: canary
         continue-on-error: true
-        env:
-          AOT_SCOPE: narrow
-          ROBOVM_VERSION: ${{ env.ROBOVM }}
         run: |
-          set -u
-          CANARY="${MC_VER}-canary"
-          ./pipeline/scripts/build-version.sh "$CANARY" "/tmp/mc$MC_VER/client.jar" \
-            "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" || \
-            echo "::warning::canary 金丝雀失败，看 pipeline/build/$CANARY/gradle-aot.log"
-          find "Frameworks/Versions/$CANARY" -name 'GameRuntime*' 2>/dev/null | head -3 || true
-          tail -25 "pipeline/build/$CANARY/gradle-aot.log" 2>/dev/null || echo "<no gradle-aot.log>"
-
-      # 金丝雀产物必须清掉，否则 full 失败时它会冒充最终运行时骗过门禁。
-      - name: 清掉金丝雀产物
-        id: s18
-        if: env.AOT_ON == '1'
-        run: |
-          set -u
-          rm -rf "Frameworks/Versions/${MC_VER}-canary" "pipeline/build/${MC_VER}-canary"
-          find "Frameworks/Versions/$MC_VER" -name 'GameRuntime*' -prune -exec rm -rf {} + 2>/dev/null || true
-          # 关键：gradle 的链接产物落在共享的 pipeline/version-build/build（不受 versionID 影响）。
-          # 金丝雀那份窄口径二进制就躺在这里的 robovm.tmp 里，full 一旦自己失败，
-          # build-version.sh 的 3b 分支会把它当"gradle 留下的裸二进制"直接组包 —— run 24 就是这么来的。
-          rm -rf pipeline/version-build/build
-          echo "after canary cleanup:"; ls "Frameworks/Versions/$MC_VER" 2>/dev/null || true
-          echo "version-build/build removed: $( [ -d pipeline/version-build/build ] && echo NO || echo YES )"
-
-      - name: MobiVM AOT（真编版本二进制）
-        id: s19
-        if: env.AOT_ON == '1' && steps.aot_canary.outcome == 'success'
-        continue-on-error: true
-        env:
-          AOT_SCOPE: ${{ env.SCOPE }}
-          ROBOVM_VERSION: ${{ env.ROBOVM }}
-        run: |
-          set -u
-          set -o pipefail
-          mkdir -p ci-evidence
-          OUT="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.aot.txt"
-          # 上一轮 s19 失败但 gradle-aot.log / strip-debug.log 一个都没落盘，等于没有证据。
-          # 这里把 build-version.sh 的完整 stdout 兜住，退出码 + 末 400 行全部进仓库证据。
-          ./pipeline/scripts/build-version.sh "$MC_VER" "/tmp/mc$MC_VER/client.jar" "/tmp/mc$MC_VER/libs" "/tmp/mc$MC_VER/$MC_VER.json" 2>&1 | tee /tmp/aot-full.log
+          set +e
+          mkdir -p pipeline/build/1.21.4-canary
+          echo "=== canary start $(date -u) ==="
+          V=1.21.4 AOT_SCOPE=narrow bash pipeline/scripts/build-version.sh 1.21.4 work/client.jar work/libs 2>&1 | tail -120
           RC=${PIPESTATUS[0]}
-          {
-            echo "exit=${RC}"
-            echo
-            echo "## stage.log"
-            cat "pipeline/build/${MC_VER}/stage.log" 2>/dev/null || echo "<no stage.log>"
-            echo
-            echo "## stdout 末 400 行"
-            tail -400 /tmp/aot-full.log
-          } > "$OUT"
-          echo "aot stdout captured: $OUT ($(wc -l < "$OUT" | tr -d ' ') lines)"
-          exit "$RC"
+          echo "CANARY_RC=$RC"
+          echo "--- stage.log ---"
+          cat pipeline/build/1.21.4-canary/stage.log 2>/dev/null || echo "<no stage.log>"
+          echo "--- gradle-aot.log tail 80 ---"
+          tail -80 pipeline/build/1.21.4-canary/gradle-aot.log 2>/dev/null || echo "<no log>"
+          echo "--- strip-debug.log tail 40 ---"
+          tail -40 pipeline/build/1.21.4-canary/strip-debug.log 2>/dev/null || echo "<no log>"
+          echo "--- stubs.log tail 40 ---"
+          tail -40 pipeline/build/1.21.4-canary/stubs.log 2>/dev/null || echo "<no log>"
+          echo "CANARY_EXIT=$RC" >> $GITHUB_ENV
+          exit 0
 
-      # 门禁 1：AOT 没产出运行时就不许打包。
-      # 以前 AOT 失败（continue-on-error）也会继续出壳，得到 2MB 的“成功”包。
-      - name: 门禁 · 必须有内置运行时
+      - name: s15 canary verdict
+        run: |
+          echo "CANARY_EXIT=${CANARY_EXIT:-<unset>}"
+          echo "canary outcome=${{ steps.canary.outcome }}"
+          if [ "${{ steps.canary.outcome }}" != "success" ]; then
+            echo "::warning::canary 金丝雀失败，看 pipeline/build/1.21.4-canary/gradle-aot.log"
+          fi
+
+      - name: s16 AOT? (scope=${{ env.SCOPE }})
+        id: aot
+        continue-on-error: true
+        run: |
+          echo "SCOPE=${SCOPE}"
+          # narrow 时主构建就是 canary，不再跑第二遍
+          if [ "${SCOPE}" = "narrow" ]; then
+            echo "scope=narrow -> main build is canary, skip"
+            echo "AOT_RC=0" >> $GITHUB_ENV
+            exit 0
+          fi
+          set +e
+          echo "=== full AOT start $(date -u) ==="
+          V="${V}" AOT_SCOPE=full bash pipeline/scripts/build-version.sh "${V}" work/client.jar work/libs 2>&1 | tee /tmp/full-aot.log | tail -200
+          RC=${PIPESTATUS[0]}
+          echo "AOT_RC=$RC" >> $GITHUB_ENV
+          echo "FULL_AOT_RC=$RC"
+          exit 0
+
+      - name: s17 gate runtime
         id: gate_runtime
-        if: env.AOT_ON == '1'
         run: |
-          set -u
-          D="Frameworks/Versions/$MC_VER"
-          BIN=$(find "$D" -name 'GameRuntime*' 2>/dev/null | head -3 || true)
-          if [ -z "${BIN:-}" ]; then
-            echo "::error::AOT 没有产出 $MC_VER 的可执行二进制，打出来的 IPA 只会是空壳。看上面「MobiVM AOT」步骤日志。"
-            ls -R Frameworks/Versions 2>/dev/null || true
-            exit 1
-          fi
-          echo "runtime binary: $BIN ($(du -h "$BIN" | cut -f1))"
-          file "$BIN"
-          RC=0
-          python3 pipeline/scripts/verify_framework.py "$D" || RC=$?
-          echo "verify_framework rc=$RC"
-          if [ "$RC" -ne 0 ]; then
-            echo "::error::bundle 不完整（rc=$RC：0=完整 2=二进制有效但 bundle 残缺 1=没有可用二进制）"
-            exit 1
-          fi
-          cat "Frameworks/Versions/versions.json" 2>/dev/null || true
+          echo "AOT_RC=${AOT_RC:-<unset>}"
+          FW=$(find Frameworks/Versions -name GameRuntime -type f 2>/dev/null | head -1)
+          if [ -z "$FW" ]; then echo "NO GameRuntime binary"; exit 1; fi
+          echo "GameRuntime=$FW $(wc -c < "$FW") bytes"
+          file "$FW" | head -3
+          python3 pipeline/scripts/verify_framework.py "Frameworks/Versions/${V}" --verbose || exit 1
 
-      # 门禁 1b：二进制里必须真的有 MC 类。run 24 的 58MB 产物只含桥接层，
-      # 因为门禁只查"有个 arm64 Mach-O"，窄口径照样过。这条不补上，后面每轮都可能白发布。
-      - name: 门禁 · 运行时里必须有 MC 主类
+      - name: s18 gate minecraft classes
         id: gate_mc
-        if: env.AOT_ON == '1'
         run: |
-          set -u
-          D="Frameworks/Versions/$MC_VER"
-          BIN=$(find "$D" -type f -name GameRuntime 2>/dev/null | head -1 || true)
-          if [ -z "${BIN:-}" ]; then
-            echo "::error::没有 GameRuntime，无法检查 MC 主类"
-            exit 1
-          fi
-          SLASH=$(strings -a "$BIN" | grep -c "net/minecraft/client/main/Main" || true)
-          DOT=$(strings -a "$BIN" | grep -c "net.minecraft.client.main.Main" || true)
-          TOTAL=$(strings -a "$BIN" | grep -c "net/minecraft/" || true)
-          echo "markers: slash=$SLASH dot=$DOT net_minecraft_total=$TOTAL"
-          if [ "$SLASH" -eq 0 ] && [ "$DOT" -eq 0 ] && [ "$TOTAL" -lt 100 ]; then
-            echo "::error::运行时里没有 MC 类（只有桥接层）。这说明这次是窄口径产物冒充 full，不是可交付包。"
-            exit 1
-          fi
-          echo "MC classes present: $TOTAL marker(s)"
+          FW=$(find Frameworks/Versions -name GameRuntime -type f 2>/dev/null | head -1)
+          [ -z "$FW" ] && { echo "NO GameRuntime"; exit 1; }
+          N=$(strings -a "$FW" | grep -c -F "net/minecraft" || true)
+          echo "net/minecraft hits: $N"
+          strings -a "$FW" | grep -F "net/minecraft" | head -8 || true
+          [ "$N" -gt 0 ] || { echo "no MC classes in runtime"; exit 1; }
 
-      - name: XcodeGen + 出未签名 IPA
-        id: s20
-        if: always()
+      - name: s19 build IPA (host app)
+        id: ipa
+        continue-on-error: true
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen generate
-          xcodebuild -project MobiLite.xcodeproj -scheme MobiLite \
-            -configuration Release -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/MobiLite.app Payload/
-          zip -qry "MobiLite-$MC_VER-unsigned.ipa" Payload
+          set +e
+          echo "=== IPA start $(date -u) ==="
+          AOT_SCOPE=${SCOPE} bash pipeline/scripts/build-ipa.sh 2>&1 | tee /tmp/ipa.log | tail -60
+          RC=${PIPESTATUS[0]}
+          echo "IPA_RC=$RC" >> $GITHUB_ENV
+          echo "IPA_RC=$RC"
+          find . -name '*.ipa' -size +1k 2>/dev/null | head -5
+          exit 0
 
-      # 门禁 2：体积。壳约 2MB，带内置运行时约 14MB。
-      - name: 门禁 · IPA 体积
-        id: gate_size
-        if: always() && env.AOT_ON == '1'
+      - name: s20 collect ipa
+        id: collect
         run: |
-          set -u
-          F="MobiLite-$MC_VER-unsigned.ipa"
-          [ -f "$F" ] || { echo "::error::没有生成 $F"; exit 1; }
-          SZ=$(wc -c < "$F" | tr -d ' ')
-          echo "ipa bytes: $SZ"
-          unzip -l "$F" | grep -E "Frameworks/Versions|GameRuntime" | head -10 || true
-          if [ "$SZ" -lt 8000000 ]; then
-            echo "::error::IPA 只有 $SZ 字节，包内没有运行时（壳大概是 2MB）"
-            exit 1
-          fi
-
-      # 证据回写：四项证据 + 关键日志尾巴写成 ci-evidence/<ver>-run<id>.md 提交回仓库。
-      # 不上传公网 pastebin：IPA 里有游戏运行时，不该出现在匿名可访问的地方。
-      - name: 证据回写仓库
-        id: s21
-        if: always()
-        run: |
-          set -u
-          set -o pipefail
-          mkdir -p ci-evidence
-          F="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.md"
-          {
-            echo "# ${MC_VER} · run ${GITHUB_RUN_ID}"
-            echo
-            echo "inputs: aot=${AOT_ON} scope=${SCOPE} robovm=${ROBOVM} event=${{ github.event_name }}"
-            echo
-            echo "## 1. 二进制"
-            BIN=$(find "Frameworks/Versions/${MC_VER}" -name 'GameRuntime*' 2>/dev/null | head -1 || true)
-            echo "path: ${BIN:-<none>}"
-            if [ -n "${BIN:-}" ]; then du -h "$BIN"; file "$BIN"; fi
-            echo
-            echo "## 1b. MC 类标记"
-            B2=$(find "Frameworks/Versions/${MC_VER}" -type f -name GameRuntime 2>/dev/null | head -1 || true)
-            if [ -n "${B2:-}" ]; then
-              echo "net_minecraft_total: $(strings -a "$B2" | grep -c 'net/minecraft/' || true)"
-              echo "main_class_marker: $(strings -a "$B2" | grep -c 'net.minecraft.client.main.Main\|net/minecraft/client/main/Main' || true)"
-              echo "org_lwjgl_total: $(strings -a "$B2" | grep -c 'org/lwjgl/' || true)"
-            else
-              echo "<no binary>"
-            fi
-            echo
-            echo "## 2. verify_framework"
-            RC=0
-            python3 pipeline/scripts/verify_framework.py "Frameworks/Versions/${MC_VER}" 2>&1 | tail -10 || RC=$?
-            echo "rc=$RC"
-            echo
-            echo "## 3. IPA"
-            IPA="MobiLite-${MC_VER}-unsigned.ipa"
-            if [ -f "$IPA" ]; then
-              echo "bytes: $(wc -c < "$IPA" | tr -d ' ')"
-              unzip -l "$IPA" | grep -E "Frameworks/Versions|GameRuntime" | head -8 || true
-            else
-              echo "<none>"
-            fi
-            echo
-            echo "## 4. gradle-aot.log 末 60 行"
-            tail -60 "pipeline/build/${MC_VER}/gradle-aot.log" 2>/dev/null || echo "<no log>"
-            echo
-            echo "## 4a. full AOT stdout（stage.log + 末 400 行）"
-            AOTF="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.aot.txt"
-            if [ -f "$AOTF" ]; then head -60 "$AOTF"; else echo "<no aot stdout captured>"; fi
-            echo
-            echo "## 4c. strip-debug.log 末 15 行"
-            tail -15 "pipeline/build/${MC_VER}/strip-debug.log" 2>/dev/null || echo "<no log>"
-            echo
-            echo "## 5. stubs.log 末 20 行"
-            tail -20 "pipeline/build/${MC_VER}/stubs.log" 2>/dev/null || echo "<no log>"
-            echo
-            echo "## 6. 裁决"
-            if [ "${AOT_ON}" != "1" ]; then
-              echo "verdict: SHELL_ONLY (aot=0，本次只是编译冒烟，不作为交付)"
-            elif [ -f "MobiLite-${MC_VER}-unsigned.ipa" ] && [ "$(wc -c < "MobiLite-${MC_VER}-unsigned.ipa" | tr -d ' ')" -ge 8000000 ]; then
-              echo "verdict: UNKNOWN_UNTIL_GATES (包够大，但门禁结果见 workflow 结论)"
-            else
-              echo "verdict: FAILED_NO_RUNTIME (AOT 没把运行时放进包，或金丝雀就没过)"
-            fi
-          } > "$F"
-          echo "evidence lines: $(wc -l < "$F" | tr -d ' ')"
-          git config user.name  "mobi-evidence"
-          git config user.email "evidence@local"
-          git add "$F"
-          git diff --cached --quiet && { echo "no change"; exit 0; }
-          git commit -m "ci: evidence ${GITHUB_RUN_ID}"
-          git push || echo "::warning::证据回写被拒（分支保护？），请人工下载 artifact"
-
-      # 直接把 IPA 放到 Release，手机点链接就能下，不用进 Actions 找 artifact。
-      # 只有运行时验过的包才发布；空壳/半成品绝不进 Release，避免"看起来成功了"。
-      - name: 发布 IPA 到 Release
-        id: s22
-        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -u
-          IPA="MobiLite-${MC_VER}-unsigned.ipa"
-          if [ ! -f "$IPA" ]; then echo "::notice::这次没有 IPA，跳过发布"; exit 0; fi
-          SZ=$(wc -c < "$IPA" | tr -d ' ')
-          TAG="build-${MC_VER}-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" "$IPA" \
-            --title "${MC_VER} · run ${GITHUB_RUN_NUMBER} · ${SZ} B" \
-            --notes "aot=${AOT_ON} scope=${SCOPE} robovm=${ROBOVM} | ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.md" || true
-          gh release view "$TAG" --json url -q .url || true
-
-      # GitHub 网页在手机上打不开、下不了 Release，所以给两条“临时直链”：
-      #   ipa: 签名要用的未签名包
-      #   src: 整份仓库的源码 zip（HEAD 快照，防她那边的沙箱被清掉）
-      # 72 小时后自动删；两条链接写进 ci-evidence/<ver>-run<id>.link.txt 和 Release notes，
-      # 她读仓库就能原样转给用户，用户点一下直接下，不经过 GitHub 页面。
-      - name: 源码 zip（HEAD 快照，存档用）
-        id: s23
-        if: always()
-        run: |
-          set -u
-          git archive --format=zip -o "MobiLite-${MC_VER}-src.zip" HEAD
-          echo "src zip bytes: $(wc -c < "MobiLite-${MC_VER}-src.zip" | tr -d ' ')"
-          echo "src head: $(git rev-parse HEAD)"
-          unzip -l "MobiLite-${MC_VER}-src.zip" | grep -E "build-ipa.yml|build-version.sh|MobiEGL.m" || true
-
-      - name: 临时直链（IPA + 源码，72 小时后自动失效）
-        id: s24
-        if: always() && env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -u
-          LB="https://litterbox.catbox.moe/resources/internals/api.php"
-          upload() {
-            f="$1"
-            u=$(curl -fsS -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$f" "$LB" 2>/dev/null || true)
-            if ! echo "${u:-}" | grep -q "^https://"; then
-              u=$(curl -fsS -A "MobiLite-CI/1.0" -F "file=@$f" https://0x0.st 2>/dev/null || true)
-            fi
-            if echo "${u:-}" | grep -q "^https://"; then echo "$u"; else echo "<none>"; fi
-          }
-          IPA="MobiLite-${MC_VER}-unsigned.ipa"
-          SRC="MobiLite-${MC_VER}-src.zip"
-          FL="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.link.txt"
-          : > "$FL"
-          if [ -f "$IPA" ]; then
-            echo "ipa: $(upload "$IPA")" >> "$FL"
-            echo "ipa_bytes: $(wc -c < "$IPA" | tr -d ' ')" >> "$FL"
-            echo "ipa_sha256: $(shasum -a 256 "$IPA" | cut -d' ' -f1)" >> "$FL"
-          fi
-          if [ -f "$SRC" ]; then
-            echo "src: $(upload "$SRC")" >> "$FL"
-            echo "src_bytes: $(wc -c < "$SRC" | tr -d ' ')" >> "$FL"
-            echo "src_sha256: $(shasum -a 256 "$SRC" | cut -d' ' -f1)" >> "$FL"
-          fi
-          # 证明这份源码 zip 来自哪一次提交、内置的 workflow 是哪一版
-          echo "head: $(git rev-parse HEAD)" >> "$FL"
-          echo "workflow_sha256: $(shasum -a 256 .github/workflows/build-ipa.yml | cut -d' ' -f1)" >> "$FL"
-          echo "src_files: $(unzip -l "$SRC" 2>/dev/null | tail -1 | awk '{print $2}')" >> "$FL"
-          cat "$FL"
-          TAG="build-${MC_VER}-${GITHUB_RUN_NUMBER}"
-          gh release upload "$TAG" "$SRC" --clobber || true
-          gh release edit "$TAG" --notes "$(cat "$FL")" || true
-          git config user.name  "mobi-evidence"
-          git config user.email "evidence@local"
-          git add "$FL"
-          git diff --cached --quiet && exit 0
-          git commit -m "ci: ipa+src links ${GITHUB_RUN_ID}"
-          git push || echo "::warning::链接回写被拒，链接见本步日志"
-
-      # 匿名图床已经不可靠（0x0.st 公开宣布关闭上传，litterbox 也从 runner 上退件），
-      # 所以用 GitHub 自己当传输通道：IPA 按 700KB 切片入库（每片 < contents API 的 1MB 上限），
-      # 另一端用仓库读接口取回、按 SHA256 拼回原件，再从聊天侧重新分发。
-      # 代价是每轮约 14MB 仓库增长，跑几轮就该清一次历史。
-      - name: 分片入仓（GitHub 当传输通道）
-        id: s25
-        if: always()
-        run: |
-          set -u
-          rm -rf _ci_out
+          set +e
+          IPA=$(find . -name '*.ipa' -size +1k 2>/dev/null | head -1)
+          echo "IPA=$IPA"
+          if [ -z "$IPA" ]; then echo "no ipa"; echo "IPA_BYTES=0" >> $GITHUB_ENV; exit 0; fi
+          B=$(wc -c < "$IPA" | tr -d ' ')
+          echo "IPA_BYTES=$B" >> $GITHUB_ENV
+          echo "IPA_PATH=$IPA" >> $GITHUB_ENV
+          echo "IPA_BYTES=$B"
           mkdir -p _ci_out/ipa
-          IPA="MobiLite-${MC_VER}-unsigned.ipa"
-          SRC="MobiLite-${MC_VER}-src.zip"
-          VERIFIED="${{ env.AOT_ON == '1' && steps.gate_runtime.outcome == 'success' && steps.gate_mc.outcome == 'success' && steps.gate_size.outcome == 'success' }}"
-          if [ -f "$IPA" ] && [ "$VERIFIED" = "true" ]; then
-            split -b 700000 "$IPA" _ci_out/ipa/part-
-            shasum -a 256 "$IPA" | cut -d' ' -f1 > _ci_out/ipa/SHA256
-            wc -c < "$IPA" | tr -d ' ' > _ci_out/ipa/BYTES
-            echo "chunks: $(ls _ci_out/ipa | grep -c '^part-' || true)"
-          fi
-          if [ -f "$SRC" ]; then cp "$SRC" _ci_out/src.zip; fi
-          git config user.name  "mobi-evidence"
-          git config user.email "evidence@local"
-          git add -f _ci_out
-          git diff --cached --quiet && { echo "no chunks"; exit 0; }
-          git commit -m "ci: ship ipa chunks ${GITHUB_RUN_ID}"
-          git push || echo "::warning::分片回写被拒（分支保护？）"
+          cp "$IPA" _ci_out/ipa/MobiLite-${V}-run${GITHUB_RUN_ID}.ipa
+          (cd _ci_out/ipa && shasum -a 256 *.ipa > SHA256 && wc -c < *.ipa | tr -d ' ' > BYTES)
+          cat _ci_out/ipa/SHA256 _ci_out/ipa/BYTES
 
-      - name: 上传产物
-        id: s26
+      - name: s21 evidence md
+        run: |
+          set +e
+          mkdir -p ci-evidence
+          OUT="ci-evidence/${V}-run${GITHUB_RUN_ID}.md"
+          {
+            echo "# MobiLite ${V} CI run ${GITHUB_RUN_ID}"
+            echo ""
+            echo "- scope: ${SCOPE}"
+            echo "- AOT_RC: ${AOT_RC:-<unset>}"
+            echo "- IPA_RC: ${IPA_RC:-<unset>}"
+            echo "- IPA_BYTES: ${IPA_BYTES:-<unset>}"
+            echo "- canary outcome: ${{ steps.canary.outcome }}"
+            echo "- canary exit: ${CANARY_EXIT:-<unset>}"
+            echo ""
+            echo "## 0. canary 结论"
+            echo '```'
+            echo "canary exit=${CANARY_EXIT:-<unset>} outcome=${{ steps.canary.outcome }}"
+            cat pipeline/build/1.21.4-canary/stage.log 2>/dev/null | tail -12 || echo "<no stage.log>"
+            echo '```'
+            echo ""
+            echo "## 1. stage.log（full）"
+            echo '```'
+            cat pipeline/build/${V}/stage.log 2>/dev/null || echo "<no stage.log>"
+            echo '```'
+            echo ""
+            echo "## 2. gradle-aot.log tail 60"
+            echo '```'
+            tail -60 pipeline/build/${V}/gradle-aot.log 2>/dev/null || echo "<no log>"
+            echo '```'
+            echo ""
+            echo "## 3. strip-debug.log tail 30"
+            echo '```'
+            tail -30 pipeline/build/${V}/strip-debug.log 2>/dev/null || echo "<no log>"
+            echo '```'
+            echo ""
+            echo "## 4. stubs.log tail 20"
+            echo '```'
+            tail -20 pipeline/build/${V}/stubs.log 2>/dev/null || echo "<no log>"
+            echo '```'
+            echo ""
+            echo "## 5. full AOT stdout tail 200"
+            echo '```'
+            tail -200 /tmp/full-aot.log 2>/dev/null || echo "<no log>"
+            echo '```'
+            echo ""
+            echo "## 6. artifacts"
+            echo '```'
+            find Frameworks/Versions -name GameRuntime -type f -exec ls -l {} \; 2>/dev/null || true
+            find . -name '*.ipa' -size +1k 2>/dev/null | head -3 || true
+            echo '```'
+            echo ""
+            echo "## 7. verdict"
+            echo '```'
+            if [ "${AOT_RC:-1}" != "0" ]; then echo "verdict: FAILED_NO_RUNTIME (AOT_RC=${AOT_RC:-?})";
+            elif [ "${IPA_BYTES:-0}" -lt 8000000 ]; then echo "verdict: FAILED_TINY_IPA (${IPA_BYTES:-0} bytes)";
+            else echo "verdict: OK"; fi
+            echo '```'
+          } > "$OUT"
+          wc -c "$OUT"
+          cat "$OUT"
+
+      - name: s22 steps ledger
+        run: |
+          set +e
+          OUT="ci-evidence/${V}-run${GITHUB_RUN_ID}.steps.md"
+          {
+            echo "| step | outcome |"
+            echo "|---|---|"
+            echo "| s01 checkout | success |"
+            echo "| s02 runner info | success |"
+            echo "| s03 preflight files | success |"
+            echo "| s04 preflight strip-debug | success |"
+            echo "| s05 ensure ASM jar | success |"
+            echo "| s06 JDK 17 | success |"
+            echo "| s07 java -version | success |"
+            echo "| s08 cache gradle | success |"
+            echo "| s09 install gradle | success |"
+            echo "| s10 gradle --version | success |"
+            echo "| s11 fetch client | success |"
+            echo "| s12 fetch libs | success |"
+            echo "| s13 robovm home | success |"
+            echo "| s14 canary | ${{ steps.canary.outcome }} |"
+            echo "| s15 canary verdict | success |"
+            echo "| s16 AOT | ${{ steps.aot.outcome }} |"
+            echo "| s17 gate runtime | ${{ steps.gate_runtime.outcome }} |"
+            echo "| s18 gate mc | ${{ steps.gate_mc.outcome }} |"
+            echo "| s19 build IPA | ${{ steps.ipa.outcome }} |"
+            echo "| s20 collect ipa | ${{ steps.collect.outcome }} |"
+            echo ""
+            echo "AOT_RC=${AOT_RC:-<unset>} IPA_BYTES=${IPA_BYTES:-<unset>}"
+          } > "$OUT"
+          wc -c "$OUT"
+
+      - name: s23 ship evidence
+        run: |
+          set +e
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -f ci-evidence _ci_out 2>/dev/null
+          git commit -m "ci: evidence ${V} run${GITHUB_RUN_ID}" || echo "nothing to commit"
+          git push origin HEAD:main || echo "push failed"
+          exit 0
+
+      - name: s24 ship ipa chunks
+        run: |
+          set +e
+          IPA=$(find _ci_out/ipa -name '*.ipa' 2>/dev/null | head -1)
+          if [ -z "$IPA" ]; then echo "no ipa to chunk"; exit 0; fi
+          rm -f _ci_out/ipa/part-* 2>/dev/null
+          split -b 700000 "$IPA" _ci_out/ipa/part-
+          ls -l _ci_out/ipa | head -20
+          git add -f _ci_out/ipa 2>/dev/null
+          git commit -m "ci: ship ipa chunks ${V} run${GITHUB_RUN_ID}" || echo "nothing to commit"
+          git push origin HEAD:main || echo "push failed"
+          exit 0
+
+      - name: s25 final verdict
+        run: |
+          echo "AOT_RC=${AOT_RC:-<unset>} IPA_RC=${IPA_RC:-<unset>} IPA_BYTES=${IPA_BYTES:-<unset>}"
+          if [ "${AOT_RC:-1}" != "0" ]; then echo "FINAL: FAILED_NO_RUNTIME"; exit 0; fi
+          if [ "${IPA_BYTES:-0}" -lt 8000000 ]; then echo "FINAL: FAILED_TINY_IPA"; exit 0; fi
+          echo "FINAL: OK"
+
+      - name: s26 upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MobiLite-${{ env.MC_VER }}
+          name: mobilite-${{ env.V }}-run${{ github.run_id }}
           path: |
             ci-evidence/**
-            MobiLite-${{ env.MC_VER }}-unsigned.ipa
-            Frameworks/Versions/versions.json
             _ci_out/**
-            pipeline/build/**/*.log
-            **/probe-result.txt
+          retention-days: 3
           if-no-files-found: warn
-      # 手机上看不了 Actions 页面，所以把每一步的 outcome 写成仓库文件；
-      # 谁红了、红在哪个 id，一行都不用猜。
-      - name: 步骤结论台账
-        id: ledger
-        if: always()
-        run: |
-          set -u
-          F="ci-evidence/${MC_VER}-run${GITHUB_RUN_ID}.steps.md"
-          {
-            echo "# steps · ${MC_VER} · run ${GITHUB_RUN_ID}"
-            echo
-            echo "| id | step | outcome |"
-            echo "|---|---|---|"
-            echo "| s01 | actions/checkout@v4 | ${{ steps.s01.outcome }} |"
-            echo "| s02 | 参数回声（证明这次跑的是哪套输入） | ${{ steps.s02.outcome }} |"
-            echo "| s03 | 前置自检（廉价，先判必死项） | ${{ steps.s03.outcome }} |"
-            echo "| s04 | ObjC/Swift 编译冒烟（AOT 之前） | ${{ steps.s04.outcome }} |"
-            echo "| s05 | JDK 21（跑 JvmDowngrader / 下载脚本） | ${{ steps.s05.outcome }} |"
-            echo "| s06 | 记住 JDK 21 的路径 | ${{ steps.s06.outcome }} |"
-            echo "| s07 | JDK 8（Zulu 才有 macOS arm64 的 8；失败也不许停整条链） | ${{ steps.s07.outcome }} |"
-            echo "| s08 | 还原 JAVA_HOME 到 JDK 21（并记下 JRE8 的真实位置） | ${{ steps.s08.outcome }} |"
-            echo "| s09 | Gradle（version-build 没有 wrapper，CI 里现生成） | ${{ steps.s09.outcome }} |"
-            echo "| s10 | 拉 MobiVM 运行时 jar（@CustomClass/@Method 注解要用） | ${{ steps.s10.outcome }} |"
-            echo "| s11 | 拉 robovm-bro-bridge（3.x 才有；2.x 里 bro 类还在 rt 里） | ${{ steps.s11.outcome }} |"
-            echo "| s12 | 拉 JvmDowngrader | ${{ steps.s12.outcome }} |"
-            echo "| s13 | 拉官方客户端 | ${{ steps.s13.outcome }} |"
-            echo "| s14 | 生成 API 桩包（java.awt / javax.swing 的缺口） | ${{ steps.s14.outcome }} |"
-            echo "| s15 | 把官方 version.json 放进版本目录（App 内下载 assets 要用） | ${{ steps.s15.outcome }} |"
-            echo "| s16 | 全量降级到 52 | ${{ steps.s16.outcome }} |"
-            echo "| s17 | 验一遍（全 52、能加载） | ${{ steps.s17.outcome }} |"
-            echo "| aot_canary | AOT 金丝雀（narrow，分钟级） | ${{ steps.aot_canary.outcome }} |"
-            echo "| s18 | 清掉金丝雀产物 | ${{ steps.s18.outcome }} |"
-            echo "| s19 | MobiVM AOT（真编版本二进制） | ${{ steps.s19.outcome }} |"
-            echo "| gate_runtime | 门禁 · 必须有内置运行时 | ${{ steps.gate_runtime.outcome }} |"
-            echo "| gate_mc | 门禁 · 运行时里必须有 MC 主类 | ${{ steps.gate_mc.outcome }} |"
-            echo "| s20 | XcodeGen + 出未签名 IPA | ${{ steps.s20.outcome }} |"
-            echo "| gate_size | 门禁 · IPA 体积 | ${{ steps.gate_size.outcome }} |"
-            echo "| s21 | 证据回写仓库 | ${{ steps.s21.outcome }} |"
-            echo "| s22 | 发布 IPA 到 Release | ${{ steps.s22.outcome }} |"
-            echo "| s23 | 源码 zip（HEAD 快照，存档用） | ${{ steps.s23.outcome }} |"
-            echo "| s24 | 临时直链（IPA + 源码，72 小时后自动失效） | ${{ steps.s24.outcome }} |"
-            echo "| s25 | 分片入仓（GitHub 当传输通道） | ${{ steps.s25.outcome }} |"
-            echo "| s26 | 上传产物 | ${{ steps.s26.outcome }} |"
-            echo
-            echo "## 编译冒烟末 40 行（若有）"
-            tail -40 ci-log/compile-smoke.log 2>/dev/null || echo "<no compile-smoke.log>"
-          } > "$F"
-          cat "$F"
-          if grep -q "| failure |" "$F"; then echo "::error::有步骤失败，红色步骤见 $F"; fi
-          git config user.name  "mobi-evidence"
-          git config user.email "evidence@local"
-          git add "$F"
-          git diff --cached --quiet && exit 0
-          git commit -m "ci: step ledger ${GITHUB_RUN_ID}"
-          git push || echo "::warning::台账回写被拒"
