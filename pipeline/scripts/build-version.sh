@@ -100,6 +100,21 @@ if [ "${AOT_STUBS:-1}" = "1" ]; then
   log "stubs 退出码 = ${STUB_RC}（非 0 不影响后面，日志里能看到缺什么）"
 fi
 
+# ---------- 2d/5 桩改名 + 引用重映射 ----------
+# jrt 全模块都在 Soot 的 bootclasspath 上，桩抢不过 JDK 自带类，只能改名:
+#   java/awt/Color -> com/mobilite/shim/java/awt/Color
+# 并把 AOT 输入里所有引用同步改过去（否则 Soot 仍会去解析 JDK 的桌面实现）。
+if [ -f "$AOT_INPUT_DIR/jdk-stubs.jar" ] && [ -f "$AOT_INPUT_DIR/aot-input.jar" ]; then
+  stage "==== 2d/5 桩搬到 shim 命名空间 + 引用重映射 ===="
+  set +e
+  ASM_CP="${ASM_CP:-${ASM_JAR:-}}" "$ROOT/pipeline/scripts/relocate-stubs.sh" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/relocate.log"
+  RL_RC=${PIPESTATUS[0]}
+  set -e
+  [ "$RL_RC" -eq 0 ] || die "桩重映射失败 rc=${RL_RC}（不修就会退回 jdk.jfr.Event 冲突），详见 $WORK/relocate.log" 6
+else
+  stage "==== 2d/5 跳过（缺 jdk-stubs.jar 或 aot-input.jar）==="
+fi
+
 # ---------- 2c/5 去掉局部变量表 ----------
 # RoboVM 的 Soot 读取器遇到 JvmDowngrader 改写后不一致的 LocalVariableTable 会直接中止：
 #   Found LocalVariables do not refer to a variable with the same name
@@ -162,7 +177,7 @@ GRADLE_RC=${PIPESTATUS[0]}
 set -e
 if [ "$GRADLE_RC" != 0 ]; then
   # 只留根因：完整堆栈有几百行，tail 取不到 "What went wrong" 那一段
-  echo "[build-version] gradle 失败 rc=$GRADLE_RC，根因摘要："
+  echo "[build-version] gradle 失败 rc=${GRADLE_RC}，根因摘要："
   sed -n '/What went wrong/,+14p' "$GRADLE_LOG" 2>/dev/null | head -24 || true
   grep -m2 -E "has been compiled by a more recent version|Unsupported class file|error: |Exception in thread" \
        "$GRADLE_LOG" 2>/dev/null | head -8 || true
