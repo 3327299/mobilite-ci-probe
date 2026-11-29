@@ -1,0 +1,139 @@
+## canary exit=0
+
+## 机器
+/dev/disk2s1s1   320Gi    10Gi    43Gi    20%    426k  450M    0%   /
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               93558.
+Pages active:                             88711.
+Pages inactive:                          124536.
+Pages speculative:                         2770.
+Pages throttled:                              0.
+
+## stage.log
+[04:20:27Z] ==== 1/5 全量降级（客户端 + 依赖 → 52）====
+[04:22:01Z] ==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）====
+[04:22:47Z] ==== 2b/5 生成编译期桩 jar ====
+[04:22:50Z] ==== 2c/5 去掉局部变量表（AOT 输入）====
+[04:23:23Z] ==== 3/5 MobiVM AOT（scope=narrow）====
+[04:23:23Z] gradle java -version: openjdk version "21.0.13.1" 2026-11-17 LTS
+[04:31:42Z] ==== 3b/5 在 gradle 临时目录找到可用链接产物：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/arm64/GameRuntime.framework/GameRuntime ====
+[04:31:43Z] ==== 4b/5 二进制证物（scope=narrow，/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/ios-arm64/GameRuntime.framework/GameRuntime）====
+[04:31:43Z] ==== 5/5 刷新清单 ====
+
+## stdout 末 200 行
+[build-version] version.json -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/version.json
+[build-version] DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+[build-version] gradle = /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/version-build/gradlew
+[build-version] ==== 1/5 全量降级（客户端 + 依赖 → 52）====
+== 依赖（逐个降级；分不清是 jar 还是目录，一律走 .tmp.jar）==
+  降级 61 个 / 原样 0 个
+== 客户端（classpath 带上已降级的依赖，否则会报 could not find class）==
+  warn: 没给 API_JAR，无前缀桩包缺失（少数异常/工具路径可能 NoClassDefFoundError）
+-rw-r--r--  1 runner  staff    27M Nov 29 04:22 /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/dg/client-shaded.jar
+下一步：pipeline/verify/verify.sh 验一遍再进 AOT
+[build-version] ==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）====
+== 1) 摊开客户端 + 所有依赖 ==
+  摊开 61 个依赖
+== 2) 剔 LWJGL 的 GLFW 实现 + 各 jar 的签名文件 ==
+== 3) 编译桥接 Java（--release 8）==
+== 4) 桥接类并入（同名类先把 jar 里那份删掉，保证桥接层优先）==
+  输入：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/aot-input.jar ( 96M)
+  GLFW.class: 已由桥接层提供
+[build-version] ==== 2b/5 生成编译期桩 jar ====
+[stubs] 编译工具
+[stubs] 扫引用：mc-downgraded.jar
+missing candidates: 75 classes, 542 methods, 4 fields -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/stubs/refs.txt
+[stubs] 生成 skip 清单（已有的类不重复造）
+[stubs] 真正缺的类：75
+[stubs] 其中热路径（桩了会埋雷，本脚本不造）：0
+[stubs] 生成桩
+stub classes generated: 75 -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar
+[stubs] 热路径缺口：0（当前运行时的 rt 已经带 java.time / nio.file / stream / function）
+[stubs] 产物：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar（AOT classpath 用 fileTree 自动吃）
+[build-version] stubs 退出码 = 0（非 0 不影响后面，日志里能看到缺什么）
+[build-version] ==== 2c/5 去掉局部变量表（AOT 输入）====
+[strip-debug] /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/aot-input.jar
+StripDebug aot-input.jar: classes=38018 stripped=38018
+[strip-debug] /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar
+StripDebug jdk-stubs.jar: classes=75 stripped=75
+[build-version] strip-debug 退出码 = 0
+[build-version] ==== 3/5 MobiVM AOT（scope=narrow）====
+wrote /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/version-build/robovm.narrow.xml
+[build-version] target = xcframework
+[build-version] 用任务：robovmInstall
+[build-version] gradle JVM 钉到 JDK21：/Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-100000002.0/arm64/Contents/Home
+[build-version] gradle java -version: openjdk version "21.0.13.1" 2026-11-17 LTS
+Fetching distribution.
+Downloading https://services.gradle.org/distributions/gradle-8.8-bin.zip
+.............10%.............20%.............30%.............40%.............50%.............60%..............70%.............80%.............90%.............100%
+
+Welcome to Gradle 8.8!
+
+Here are the highlights of this release:
+ - Running Gradle on Java 22
+ - Configurable Gradle daemon JVM
+ - Improved IDE performance for large projects
+
+For more details see https://docs.gradle.org/8.8/release-notes.html
+
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.8/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+
+> Task :compileJava
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+
+> Task :processResources NO-SOURCE
+> Task :classes
+> Task :jar
+> Task :assemble
+> Task :compileTestJava NO-SOURCE
+> Task :processTestResources NO-SOURCE
+> Task :testClasses UP-TO-DATE
+> Task :test NO-SOURCE
+> Task :check UP-TO-DATE
+> Task :build
+
+> Task :robovmInstall
+Warning: javax.annotation.Nullable is a phantom class!
+Warning: org.lwjgl.vulkan.VkInstance is a phantom class!
+Warning: org.lwjgl.vulkan.VkPhysicalDevice is a phantom class!
+Warning: org.lwjgl.vulkan.VkAllocationCallbacks is a phantom class!
+Warning: org.lwjgl.vulkan.VK is a phantom class!
+Warning: javax.annotation.concurrent.GuardedBy is a phantom class!
+Warning: javax.annotation.Nonnull is a phantom class!
+Warning: javax.annotation.meta.TypeQualifierDefault is a phantom class!
+ld: warning: -single_module is obsolete
+
+BUILD SUCCESSFUL in 8m 15s
+3 actionable tasks: 3 executed
+[build-version] gradle 退出码 = 0（install 的后处理失败也会非 0，继续往下自查产物）
+[build-version] install 产物：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/version-build/build/robovm-build/robovm/GameRuntime.xcframework
+[build-version] 已拷入 /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary，开始校验 bundle
+binary: /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/ios-arm64/GameRuntime.framework/GameRuntime: missing
+[build-version] bundle 校验返回 1
+[build-version] ==== 3b/5 在 gradle 临时目录找到可用链接产物：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/arm64/GameRuntime.framework/GameRuntime ====
+[build-version] （install() 只死在后处理，二进制已在；跳过 Xcode 后处理，自行组包）
+/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T//gameruntime.GfJWps: thin/arm64, 58086576 bytes
+/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/ios-arm64/GameRuntime.framework/GameRuntime: thin/arm64, 58086576 bytes
+bundle ok:
+  Info.plist (770 bytes)
+  ios-arm64/GameRuntime.framework/GameRuntime (58086576 bytes)
+  ios-arm64/GameRuntime.framework/Info.plist (703 bytes)
+  ios-arm64/GameRuntime.framework/Headers/MobiLiteGame.h (476 bytes)
+  ios-arm64/GameRuntime.framework/Modules/module.modulemap (109 bytes)
+binary: /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/ios-arm64/GameRuntime.framework/GameRuntime: thin/arm64, 58086576 bytes
+complete: /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary
+[build-version] ==== 4b/5 二进制证物（scope=narrow，/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/GameRuntime.xcframework/ios-arm64/GameRuntime.framework/GameRuntime）====
+[build-version]   net/minecraft/client/main/Main: 0 处
+[build-version]   rvmInstantiateFramework:        0 处
+[build-version]   MobiLiteGame:                   5 处
+[build-version]   WARN: 二进制里没有 MC 主类 —— 这一版只能验证 壳→JVM→Java 链路，点启动进不了游戏
+[build-version]   WARN: 要真进游戏，用 AOT_SCOPE=full（CI 里 inputs.scope=full）重编
+[build-version]   WARN: 缺 rvmInstantiateFramework —— 不是 framework 产物，壳会直接报错
+[build-version] ==== 5/5 刷新清单 ====
+skip 1.21.4: 没有二进制（还没编完？）
+wrote /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/versions.json with 1 version(s): ['1.21.4-canary']
+[build-version] OK：1.21.4-canary 已登记，二进制  55M
