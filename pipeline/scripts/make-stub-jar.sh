@@ -53,7 +53,8 @@ JAVAC_BIN="${JAVAC_BIN:-$(command -v javac || true)}"
 [ -z "$JAVAC_BIN" ] && JAVAC_BIN="/home/user/jdk21/bin/javac"
 [ -x "$JAVAC_BIN" ] || { echo "error: 找不到 javac（设 JAVAC_BIN）" >&2; exit 3; }
 JAVA_BIN="${JAVA_BIN:-$(dirname "$JAVAC_BIN")/java}"
-"$JAVAC_BIN" -proc:none -cp "$ASM_JAR" -d "$CLS" "$TOOLS/ScanRefs.java" "$TOOLS/GenStubs.java"
+"$JAVAC_BIN" -proc:none -cp "$ASM_JAR" -d "$CLS" \
+  "$TOOLS/ScanRefs.java" "$TOOLS/GenStubs.java"
 
 echo "[stubs] 扫引用：$(basename "$TARGET")"
 "$JAVA_BIN" -cp "$CLS:$ASM_JAR" ScanRefs "$TARGET" "$(have_jars)" "$WORK/refs.txt"
@@ -102,4 +103,8 @@ else
   echo "[stubs] 热路径缺口：0（当前运行时的 rt 已经带 java.time / nio.file / stream / function）"
 fi
 
-echo "[stubs] 产物：${OUT_JAR}（AOT classpath 用 fileTree 自动吃）"
+N_STUB=$(unzip -l "$OUT_JAR" 2>/dev/null | grep -c '\.class$' || true)
+echo "[stubs] 产物：${OUT_JAR}（${N_STUB:-?} 个类；AOT classpath 用 fileTree 自动吃）"
+if [ "${N_STUB:-0}" -eq 0 ]; then
+  echo "[stubs] WARN: 一个桩都没造，AOT 可能报 class not found（见 jrt.txt / refs.txt）"
+fi
