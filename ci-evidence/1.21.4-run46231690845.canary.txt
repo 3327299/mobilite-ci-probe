@@ -1,0 +1,82 @@
+## canary exit=6
+
+## 机器
+/dev/disk2s1s1   320Gi    10Gi    42Gi    20%    426k  445M    0%   /
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               86886.
+Pages active:                             67896.
+Pages inactive:                          124304.
+Pages speculative:                         6751.
+Pages throttled:                              0.
+
+## stage.log
+[06:04:33Z] ==== 1/5 全量降级（客户端 + 依赖 → 52）====
+[06:05:17Z] ==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）====
+[06:05:36Z] ==== 2b/5 生成编译期桩 jar ====
+[06:05:38Z] ==== 2d/5 桩搬到 shim 命名空间 + 引用重映射 ====
+
+## stdout 末 200 行
+[build-version] version.json -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/Frameworks/Versions/1.21.4-canary/version.json
+[build-version] DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+[build-version] gradle = /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/version-build/gradlew
+[build-version] ==== 1/5 全量降级（客户端 + 依赖 → 52）====
+== 依赖（逐个降级；分不清是 jar 还是目录，一律走 .tmp.jar）==
+  降级 61 个 / 原样 0 个
+== 客户端（classpath 带上已降级的依赖，否则会报 could not find class）==
+  warn: 没给 API_JAR，无前缀桩包缺失（少数异常/工具路径可能 NoClassDefFoundError）
+-rw-r--r--  1 runner  staff    27M Nov 29 06:05 /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/dg/client-shaded.jar
+下一步：pipeline/verify/verify.sh 验一遍再进 AOT
+[build-version] ==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）====
+== 1) 摊开客户端 + 所有依赖 ==
+  摊开 61 个依赖
+== 2) 剔 LWJGL 的 GLFW 实现 + 各 jar 的签名文件 ==
+== 3) 编译桥接 Java（--release 8）==
+== 4) 桥接类并入（同名类先把 jar 里那份删掉，保证桥接层优先）==
+  输入：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/aot-input.jar ( 96M)
+  GLFW.class: 已由桥接层提供
+[build-version] ==== 2b/5 生成编译期桩 jar ====
+[stubs] 编译工具
+[stubs] 扫引用：mc-downgraded.jar
+missing candidates: 75 classes, 542 methods, 4 fields -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/stubs/refs.txt
+[stubs] 生成 skip 清单（已有的类不重复造）
+[stubs] 真正缺的类：75
+[stubs] 其中热路径（桩了会埋雷，本脚本不造）：0
+[stubs] 生成桩
+stub classes generated: 75 -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar
+[stubs] 热路径缺口：0（当前运行时的 rt 已经带 java.time / nio.file / stream / function）
+[stubs] 产物：/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar（75 个类；AOT classpath 用 fileTree 自动吃）
+[build-version] stubs 退出码 = 0（非 0 不影响后面，日志里能看到缺什么）
+[build-version] ==== 2d/5 桩搬到 shim 命名空间 + 引用重映射 ====
+[relocate] 映射表：75 个类
+[relocate] jdk-stubs.jar.orig classes=75 renamed=75 hits=75 -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/jdk-stubs.jar.new
+[relocate]   * java/awt/BorderLayout
+[relocate]   * java/awt/Color
+[relocate]   * java/awt/Component
+[relocate]   * java/awt/Dimension
+[relocate]   * java/awt/Font
+[relocate]   * java/awt/Graphics
+[relocate]   * java/awt/GraphicsEnvironment
+[relocate]   * java/awt/LayoutManager
+[relocate]   * java/awt/event/ActionEvent
+[relocate]   * java/awt/event/ActionListener
+[relocate]   * java/awt/event/FocusAdapter
+[relocate]   * java/awt/event/FocusEvent
+[relocate]   ...共 75 个名字被改到
+[relocate] aot-input.jar classes=38018 renamed=0 hits=39 -> /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/aot-input/aot-input.jar.remap
+[relocate]   * java/awt/event/ActionListener
+[relocate]   * jdk/jfr/consumer/RecordedEvent
+[relocate]   * jdk/jfr/Recording
+[relocate]   * java/awt/event/ActionEvent
+[relocate]   * javax/sound/sampled/AudioFormat
+[relocate]   * jdk/jfr/EventType
+[relocate]   * jdk/jfr/Event
+[relocate]   * java/awt/event/FocusAdapter
+[relocate]   * java/awt/event/FocusEvent
+[relocate]   * javax/management/ObjectName
+[relocate]   * javax/management/MBeanNotificationInfo
+[relocate]   * javax/management/MBeanServer
+[relocate]   ...共 39 个名字被改到
+[relocate] 桩 jar：75 个类，仍在原名空间的：0
+[relocate] aot-input 残留：类型描述符 0 处 / 字符串字面 0 处（都应为 0）
+/Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/scripts/relocate-stubs.sh: line 109: SHIM_PREFIX�: unbound variable
+[build-version] ERROR: 桩重映射失败 rc=1（不修就会退回 jdk.jfr.Event 冲突），详见 /Users/runner/work/mobilite-ci-probe/mobilite-ci-probe/pipeline/build/1.21.4-canary/relocate.log 6
