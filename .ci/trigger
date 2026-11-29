@@ -1,1 +1,1 @@
-trigger: 2026-11-29 v48（canary.txt + aot.txt 必定生成 / 唯一一次触发，1.21.4 / 1 / full / 3.0.1）
+trigger: 2026-11-29 v48-r1 chmod+x（canary exit=126 Permission denied 修复，1.21.4/1/full/3.0.1）
