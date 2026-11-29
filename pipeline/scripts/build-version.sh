@@ -52,6 +52,12 @@ elif [ ! -f "$OUT_DIR/version.json" ]; then
   echo "[build-version] WARN: $OUT_DIR 缺 version.json，App 内「下载资源」会失败"
 fi
 
+stage() {
+  mkdir -p "$WORK" 2>/dev/null || true
+  echo "[$(date -u +%H:%M:%SZ)] $*" >> "${WORK:-/tmp}/stage.log" 2>/dev/null || true
+  log "$*"
+}
+
 log() { echo "[build-version] $*"; }
 die() { echo "[build-version] ERROR: $*" >&2; exit "${2:-4}"; }
 
@@ -74,19 +80,19 @@ GRADLE=$(resolve_gradle)
 log "gradle = $GRADLE"
 
 # ---------- 1/5 降级 ----------
-log "==== 1/5 全量降级（客户端 + 依赖 → ${CLASS_VER}）===="
+stage "==== 1/5 全量降级（客户端 + 依赖 → ${CLASS_VER}）===="
 "$ROOT/pipeline/scripts/downgrade-all.sh" "$MC_JAR" "$LIBS" "$WORK/dg" "$CLASS_VER"
 cp "$WORK/dg/client-shaded.jar" "$WORK/mc-downgraded.jar"
 
 # ---------- 2/5 组装 AOT 输入 ----------
-log "==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）===="
+stage "==== 2/5 组装 AOT 输入（剔掉 LWJGL 的 GLFW 桩，并进我们的桥）===="
 "$ROOT/pipeline/scripts/assemble-aot-input.sh" "$WORK/mc-downgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR"
 
 # ---------- 2b/5 编译期桩（AWT / Swing / JMX / JFR 这类冷路径）----------
 # 不做这步，AOT 会在 java/awt/Color 这种地方直接终止；做了也只是把断点往后挪一格，
 # 热路径（java.nio.file / java.time / stream）脚本会点名，那批得靠真实实现。
 if [ "${AOT_STUBS:-1}" = "1" ]; then
-  log "==== 2b/5 生成编译期桩 jar ===="
+  stage "==== 2b/5 生成编译期桩 jar ===="
   set +e
   "$ROOT/pipeline/scripts/make-stub-jar.sh" "$WORK/mc-downgraded.jar" "$WORK/dg/libs" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/stubs.log"
   STUB_RC=${PIPESTATUS[0]}
@@ -99,7 +105,7 @@ fi
 #   Found LocalVariables do not refer to a variable with the same name
 # 局部变量表只影响调试，去掉后执行不受影响；行号表保留，游戏日志仍能带行号。
 if [ "${STRIP_DEBUG:-1}" = "1" ] && [ -n "${ASM_JAR:-}" ]; then
-  log "==== 2c/5 去掉局部变量表（AOT 输入）===="
+  stage "==== 2c/5 去掉局部变量表（AOT 输入）===="
   set +e
   "$ROOT/pipeline/scripts/strip-debug.sh" "$AOT_INPUT_DIR" 2>&1 | tee "$WORK/strip-debug.log"
   SD_RC=${PIPESTATUS[0]}
@@ -107,11 +113,11 @@ if [ "${STRIP_DEBUG:-1}" = "1" ] && [ -n "${ASM_JAR:-}" ]; then
   log "strip-debug 退出码 = ${SD_RC}"
   [ "$SD_RC" -eq 0 ] || log "  WARN: strip-debug 失败，AOT 可能再次撞 LocalVariableTable"
 else
-  log "==== 2c/5 跳过去掉局部变量表（STRIP_DEBUG=${STRIP_DEBUG:-1} ASM_JAR=${ASM_JAR:-<unset>}）===="
+  stage "==== 2c/5 跳过去掉局部变量表（STRIP_DEBUG=${STRIP_DEBUG:-1} ASM_JAR=${ASM_JAR:-<unset>}）===="
 fi
 
 # ---------- 3/5 AOT ----------
-log "==== 3/5 MobiVM AOT（scope=${AOT_SCOPE}）===="
+stage "==== 3/5 MobiVM AOT（scope=${AOT_SCOPE}）===="
 CONFIG="$VB/robovm.xml"
 if [ "$AOT_SCOPE" = "narrow" ]; then
   CONFIG="$VB/robovm.narrow.xml"
@@ -169,7 +175,7 @@ else
 fi
 
 if [ "$VRC" -eq 2 ]; then
-  log "==== 3b/5 bundle 残缺（典型：Info.plist 未写出），复用已链接的二进制重新组包 ===="
+  stage "==== 3b/5 bundle 残缺（典型：Info.plist 未写出），复用已链接的二进制重新组包 ===="
   RAWBIN=$(find "$OUT_DIR" -type f -name 'GameRuntime' 2>/dev/null | head -1 || true)
   [ -z "$RAWBIN" ] && die "校验说二进制有效但找不到它，逻辑矛盾" 4
   "$ROOT/pipeline/scripts/make-framework-bundle.sh" "$RAWBIN" "$OUT_DIR" \
@@ -187,13 +193,13 @@ elif [ "$VRC" -ne 0 ]; then
   done < <(find "$VB/build/robovm.tmp" "$OUT_DIR" -maxdepth 7 -type f -name 'GameRuntime' 2>/dev/null)
 
   if [ -n "$RAWBIN" ]; then
-    log "==== 3b/5 在 gradle 临时目录找到可用链接产物：$RAWBIN ===="
+    stage "==== 3b/5 在 gradle 临时目录找到可用链接产物：$RAWBIN ===="
     log "（install() 只死在后处理，二进制已在；跳过 Xcode 后处理，自行组包）"
     "$ROOT/pipeline/scripts/make-framework-bundle.sh" "$RAWBIN" "$OUT_DIR" \
         "$VB/Info.plist" "$VB/headers" "$VB/modules/module.modulemap"
     python3 "$VERIFY" "$OUT_DIR" --verbose || die "自行组包后校验仍不完整" 4
   else
-    log "==== 3b/5 没有现成二进制，直接调 AppCompiler.build()（跳过 Xcode 后处理）===="
+    stage "==== 3b/5 没有现成二进制，直接调 AppCompiler.build()（跳过 Xcode 后处理）===="
     CPJAR=$(find "$HOME/.gradle" "$HOME/.tools" "$ROOT" -name 'robovm-gradle-plugin*.jar' 2>/dev/null | grep -F "${ROBOVM_VERSION:-3.0.1}" | head -1 || true)
     [ -z "$CPJAR" ] && CPJAR=$(find "$HOME/.gradle" "$HOME/.tools" -name 'robovm-gradle-plugin*.jar' 2>/dev/null | head -1 || true)
     [ -z "$CPJAR" ] && die "找不到 robovm-gradle-plugin-*.jar（gradle 缓存与 .tools 都没有）" 3
@@ -211,7 +217,7 @@ elif [ "$VRC" -ne 0 ]; then
     python3 "$MACHO" --verbose "$RAW" || die "$RAW 校验失败" 4
     grep -E "target class|target type|archs|linked binary" "$WORK/makeframework.log" || true
 
-    log "==== 3c/5 按 xcframework 目录结构自行组装 ===="
+    stage "==== 3c/5 按 xcframework 目录结构自行组装 ===="
     "$ROOT/pipeline/scripts/make-framework-bundle.sh" "$RAW" "$OUT_DIR" \
         "$VB/Info.plist" "$VB/headers" "$VB/modules/module.modulemap"
     python3 "$VERIFY" "$OUT_DIR" --verbose || die "自行组包后校验不完整" 4
@@ -224,7 +230,7 @@ BIN=$(find "$OUT_DIR" -type f -name 'GameRuntime' 2>/dev/null | head -1)
 # 真机侧「点启动」能不能进游戏，取决于二进制里有没有 MC 主类；
 # 壳能不能调进来，取决于 framework 入口。这两个都用 strings 直接查，别猜。
 if [ -n "$BIN" ] && [ -f "$BIN" ]; then
-  log "==== 4b/5 二进制证物（scope=${AOT_SCOPE}，${BIN}）===="
+  stage "==== 4b/5 二进制证物（scope=${AOT_SCOPE}，${BIN}）===="
   MC_HIT=$(strings -a "$BIN" 2>/dev/null | grep -c -F "net/minecraft/client/main/Main" || true)
   ENTRY_HIT=$(strings -a "$BIN" 2>/dev/null | grep -c -F "rvmInstantiateFramework" || true)
   CLASS_HIT=$(strings -a "$BIN" 2>/dev/null | grep -c -F "MobiLiteGame" || true)
@@ -244,7 +250,7 @@ if [ -n "$BIN" ] && [ -f "$BIN" ]; then
 fi
 
 # ---------- 5/5 清单 ----------
-log "==== 5/5 刷新清单 ===="
+stage "==== 5/5 刷新清单 ===="
 python3 "$ROOT/pipeline/scripts/make-registry.py" "$ROOT/Frameworks/Versions"
 
 python3 - "$ROOT/Frameworks/Versions/versions.json" "$ID" <<'PY' || die "versions.json 里没有 ${ID}，这一轮 AOT 不算成功" 5

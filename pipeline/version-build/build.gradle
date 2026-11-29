@@ -26,6 +26,8 @@ buildscript {
         maven { url 'https://oss.sonatype.org/content/repositories/snapshots' }
     }
     dependencies {
+        // buildscript 块先于 ext 求值，直接引用 ${robovmVersion} 会抛
+        // "Could not get unknown property 'robovmVersion'"，所以这里自己兜底。
         classpath "com.mobidevelop.robovm:robovm-gradle-plugin:${project.findProperty('robovmVersion') ?: '3.0.1'}"
     }
 }
@@ -40,10 +42,10 @@ repositories {
 
 
 dependencies {
-    implementation "com.mobidevelop.robovm:robovm-rt:${project.property('robovmVersion')}"
+    implementation "com.mobidevelop.robovm:robovm-rt:${robovmVersion}"
     // @NativeClass / @Method 这两个注解在 robovm-objc 里，rt 里没有（2.3.26 实测）
-    implementation "com.mobidevelop.robovm:robovm-objc:${project.property('robovmVersion')}"
-    implementation "com.mobidevelop.robovm:robovm-cocoatouch:${project.property('robovmVersion')}"
+    implementation "com.mobidevelop.robovm:robovm-objc:${robovmVersion}"
+    implementation "com.mobidevelop.robovm:robovm-cocoatouch:${robovmVersion}"
     // 降级后的 MC + 桥接 jar 由 -PaotInput 指过来，运行时用 fileTree 吃进去
     if (project.hasProperty('aotInput')) {
         implementation fileTree(dir: project.property('aotInput'), include: ['*.jar'])
